@@ -14,12 +14,15 @@ The `ifc_edit_*` tools do edit *model content* — property sets, properties, an
 
 ## Install
 
-From the repo root (this is an npm workspace package):
+From the repo root (this is an npm workspace package). Build the `javascript/` client first, because the server imports its `dist/`:
 
 ```sh
 npm install
+npm run build --workspace=javascript
 npm run build --workspace=mcp-server
 ```
+
+For a step-by-step local setup (Claude Code, Claude Desktop, Cursor, VS Code), including a copy-paste prompt that lets a coding agent do the install, see [INSTALL.md](INSTALL.md).
 
 ## Configuration
 

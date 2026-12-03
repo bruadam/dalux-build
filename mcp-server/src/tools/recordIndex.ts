@@ -11,6 +11,7 @@
 
 import { z } from 'zod';
 import type { DaluxClient } from 'dalux-build-api';
+import { withBackground } from '../rag/backgroundJobs';
 import {
   RECORD_KIND_NAMES,
   buildRecordIndex as runBuildRecordIndex,
@@ -30,6 +31,7 @@ export const buildRecordIndexInput = z.object({
   projectId: z.string(),
   kinds: kindsShape.describe('Kinds to sync (default all).'),
   refresh: z.boolean().optional().describe('Re-process unchanged records too.'),
+  background: z.boolean().optional().describe('Build all kinds in a separate local process and return at once.'),
 });
 export type BuildRecordIndexInput = z.infer<typeof buildRecordIndexInput>;
 
@@ -44,6 +46,11 @@ export async function buildRecordIndex(client: DaluxClient, args: BuildRecordInd
       'Call build_record_index again later to pick up new or changed records only.',
   };
 }
+
+export const buildRecordIndexTool = withBackground(
+  (args: BuildRecordIndexInput) => ({ kind: 'records', projectId: args.projectId, refresh: args.refresh }),
+  buildRecordIndex,
+);
 
 // ---------- search_record_index ----------
 

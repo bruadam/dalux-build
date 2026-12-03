@@ -15,6 +15,7 @@
 
 import { z } from 'zod';
 import type { DaluxClient } from 'dalux-build-api';
+import { withBackground } from '../rag/backgroundJobs';
 import { buildTaskIndex as runBuildTaskIndex, taskIndexIdFor } from '../rag/taskBuild';
 import { searchTaskIndex as runSearchTaskIndex } from '../rag/taskSearch';
 import { dropIndex, listIndexes, readManifest } from '../rag/taskStore';
@@ -26,6 +27,7 @@ import { collectProjectTasks, resolveTaskQuery, taskFilterConditionSchema } from
 export const buildTaskIndexInput = z.object({
   projectId: z.string(),
   refresh: z.boolean().optional().describe('Re-process every task, even unchanged ones.'),
+  background: z.boolean().optional().describe('Build in a separate local process and return at once.'),
 });
 export type BuildTaskIndexInput = z.infer<typeof buildTaskIndexInput>;
 
@@ -38,6 +40,11 @@ export async function buildTaskIndex(client: DaluxClient, args: BuildTaskIndexIn
       'Call build_task_index again later to pick up new or changed tasks only.',
   };
 }
+
+export const buildTaskIndexTool = withBackground(
+  (args: BuildTaskIndexInput) => ({ kind: 'tasks', projectId: args.projectId, refresh: args.refresh }),
+  buildTaskIndex,
+);
 
 // ---------- search_task_index ----------
 

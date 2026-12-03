@@ -12,10 +12,11 @@
  *   owner process has died, or that is older than LOCK_STALE_MS, is taken over.
  */
 
-import { readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 const LOCK_STALE_MS = 30 * 60 * 1000;
+const LOCK_HEARTBEAT_MS = 60 * 1000;
 const LOCK_FILE = '.build.lock';
 
 export function writeJsonAtomic(file: string, value: unknown): void {
@@ -88,9 +89,36 @@ export async function withIndexLock<T>(indexDir: string, label: string, fn: () =
       throw new Error(`Another process just started updating ${label}. Call again in a moment.`);
     }
   }
+  // A background first build can hold the lock for hours; touching it keeps
+  // the age rule from handing it to another process mid-build.
+  const heartbeat = setInterval(() => {
+    try {
+      const now = new Date();
+      utimesSync(lockPath, now, now);
+    } catch {
+      // Lock removed underneath us; the build finishes and the finally is a no-op.
+    }
+  }, LOCK_HEARTBEAT_MS);
+  heartbeat.unref();
   try {
     return await fn();
   } finally {
+    clearInterval(heartbeat);
     rmSync(lockPath, { force: true });
   }
+}
+
+/** True while a live process holds the build lock of `indexDir`. */
+export function indexLockHeld(indexDir: string): boolean {
+  const lockPath = path.join(indexDir, LOCK_FILE);
+  try {
+    statSync(lockPath);
+  } catch {
+    return false;
+  }
+  return !lockIsStale(lockPath);
+}
+
+export function processIsAlive(pid: number): boolean {
+  return processAlive(pid);
 }

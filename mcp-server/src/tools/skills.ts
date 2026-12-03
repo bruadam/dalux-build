@@ -203,6 +203,11 @@ list_file_area_indexes() / drop_file_area_index(indexId)
 - Build without a folder to index the whole file area once. A folder/extension filter only limits what that call
   processes; it fills the same index.
 - Each call processes up to 250 files or ~120 s. While \`complete\` is false, call again with the **same** arguments.
+- **Large first build (hundreds of files or more): pass \`background: true\` once.** The whole file area is then indexed
+  in a separate process on the user's computer, without blocking the chat or hitting tool timeouts. Later calls to the
+  build tool (same projectId/fileAreaId) return its progress (\`background.state\`, \`itemsInIndex\`, \`pending\`) instead
+  of building; poll sparingly (every few minutes), and search already works on what is indexed so far.
+  \`build_task_index\` and \`build_record_index\` take \`background: true\` too.
 - Folder, extensions and drawings are search-time filters: search the one index, narrowed.
 
 ## Tasks of a project

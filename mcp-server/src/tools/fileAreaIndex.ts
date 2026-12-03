@@ -11,6 +11,7 @@
 
 import { z } from 'zod';
 import type { DaluxClient } from 'dalux-build-api';
+import { withBackground } from '../rag/backgroundJobs';
 import { buildIndex } from '../rag/build';
 import { fileAreaIndexIdFor, folderSubtree, inScope, resolveScope } from '../rag/scope';
 import { searchIndex, type IndexSearchOptions } from '../rag/search';
@@ -51,6 +52,10 @@ export const buildFileAreaIndexInput = z.object({
     .max(900)
     .optional().describe('Time budget per call (default 120).'),
   refresh: z.boolean().optional().describe('Re-process every document, even unchanged ones.'),
+  background: z
+    .boolean()
+    .optional()
+    .describe('Build the whole file area in a separate local process and return at once (use for a large first build).'),
 });
 export type BuildFileAreaIndexInput = z.infer<typeof buildFileAreaIndexInput>;
 
@@ -70,9 +75,24 @@ export async function buildFileAreaIndex(client: DaluxClient, args: BuildFileAre
     failed: report.failed.slice(0, 20),
     nextStep: report.complete
       ? `Search it with search_file_area (indexId "${report.indexId}"). Call build_file_area_index again later to pick up new or revised files only.`
-      : 'Call build_file_area_index again with the same arguments to index the remaining files.',
+      : `Call build_file_area_index again with the same arguments to index the remaining files` +
+        (report.filesPending > 200
+          ? ', or once with background: true to index them all in a separate process without blocking the chat.'
+          : '.'),
   };
 }
+
+/** The tool handler: a background build of the whole file area, or one foreground pass. */
+export const buildFileAreaIndexTool = withBackground(
+  (args: BuildFileAreaIndexInput) => ({
+    kind: 'files',
+    projectId: args.projectId,
+    fileAreaId: args.fileAreaId,
+    maxFileSizeMb: args.maxFileSizeMb,
+    refresh: args.refresh,
+  }),
+  buildFileAreaIndex,
+);
 
 // ---------- search_file_area ----------
 

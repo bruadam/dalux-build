@@ -1,7 +1,7 @@
 /**
- * Build (or incrementally refresh) a temporary local RAG index over a
- * project's tasks, their change history, and their attachments' text,
- * combined one task at a time.
+ * Build (or incrementally sync) the local RAG index over a project's tasks,
+ * their change history, and their attachments' text, combined one task at a
+ * time. One index per project, kept in the persistent store.
  *
  * Unlike the file-area index (rag/build.ts), tasks and changes are already
  * structured JSON and need no download — only attachments do. A task whose
@@ -15,7 +15,7 @@
 
 import { createHash } from 'node:crypto';
 import type { DaluxClient } from 'dalux-build-api';
-import { taskIndexRoot, pruneStaleIndexes } from '../cachePaths';
+import { taskIndexDir } from '../cachePaths';
 import { collectAllDaluxItems } from '../daluxPagination';
 import { CHUNK_OVERLAP, CHUNK_SIZE, packLines } from '../extract/chunk';
 import { semanticRankingWarning } from '../mistral';
@@ -33,9 +33,7 @@ import {
   type TaskIndexManifest,
   type TaskIndexScope,
 } from './taskStore';
-
-/** Indexes nobody has touched for a week are deleted on the next build. */
-const STALE_INDEX_MS = 7 * 24 * 60 * 60 * 1000;
+import { withIndexLock } from './storeIo';
 
 /** Guard against one task with an enormous change history dominating the index. */
 const MAX_CHUNKS_PER_TASK = 50;
@@ -44,9 +42,9 @@ const MAX_CHUNKS_PER_TASK = 50;
 const MAX_ATTACHMENTS_PER_TASK_INDEX = 10;
 const ATTACHMENT_CONCURRENCY_INDEX = 6;
 
+/** The one task index of a project. */
 export function taskIndexIdFor(scope: TaskIndexScope): string {
-  const raw = [scope.projectId, scope.typeId ?? '', scope.filter ?? ''].join(':');
-  return createHash('sha256').update(raw).digest('hex').slice(0, 16);
+  return createHash('sha256').update(`tasks:${scope.projectId}`).digest('hex').slice(0, 16);
 }
 
 export interface TaskBuildOptions {
@@ -97,10 +95,19 @@ export async function buildTaskIndex(
   scope: TaskIndexScope,
   options: TaskBuildOptions = {},
 ): Promise<TaskBuildReport> {
-  const startedAt = Date.now();
-  pruneStaleIndexes(STALE_INDEX_MS, Date.now(), taskIndexRoot());
-
   const indexId = taskIndexIdFor(scope);
+  return withIndexLock(taskIndexDir(indexId), `the task index of project ${scope.projectId}`, () =>
+    syncTaskIndex(client, scope, indexId, options),
+  );
+}
+
+async function syncTaskIndex(
+  client: DaluxClient,
+  scope: TaskIndexScope,
+  indexId: string,
+  options: TaskBuildOptions,
+): Promise<TaskBuildReport> {
+  const startedAt = Date.now();
   const warnings: string[] = [];
   const useEmbeddings = embeddingsAvailable();
 
@@ -132,8 +139,8 @@ export async function buildTaskIndex(
   if (rankingWarning) warnings.push(rankingWarning);
   if (useEmbeddings) manifest.embedding = { model: EMBEDDING_MODEL, dimensions: EMBEDDING_DIMENSIONS };
 
-  const taskQuery = resolveTaskQuery({ typeId: scope.typeId ?? undefined, filter: scope.filter ?? undefined });
-  if (taskQuery.note) warnings.push(taskQuery.note);
+  // Every task of the project, unfiltered: type and filter narrow searches.
+  const taskQuery = resolveTaskQuery({});
   const [rawTasks, rawChanges, rawAttachments] = await Promise.all([
     collectProjectTasks(client, scope.projectId, taskQuery),
     collectAllDaluxItems((pageParams) => client.tasks.getProjectTaskChanges(scope.projectId, pageParams)),

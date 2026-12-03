@@ -1,5 +1,5 @@
 /**
- * Cross-task search over a temporary task index (rag/taskStore.ts) — the
+ * Cross-task search over a project's task index (rag/taskStore.ts) — the
  * task-side sibling of rag/search.ts, which searches file-area indexes.
  *
  * Brute-force cosine/BM25 over every chunk, same trade-off as the file-area
@@ -25,6 +25,8 @@ export interface TaskIndexSearchOptions {
   topK?: number;
   /** Cap on matches from any single task, so one long change history cannot fill the answer. */
   perTaskLimit?: number | null;
+  /** Only search these tasks (e.g. the ones matching a type or filter). */
+  taskIds?: ReadonlySet<string>;
 }
 
 export interface TaskIndexSearchResult {
@@ -44,13 +46,17 @@ interface Candidate {
   vector: Float32Array | null;
 }
 
-function collectCandidates(manifest: TaskIndexManifest): { candidates: Candidate[]; tasksSearched: number; missingVectors: boolean } {
+function collectCandidates(
+  manifest: TaskIndexManifest,
+  taskIds: ReadonlySet<string> | undefined,
+): { candidates: Candidate[]; tasksSearched: number; missingVectors: boolean } {
   const dimensions = manifest.embedding?.dimensions ?? 0;
   const candidates: Candidate[] = [];
   let tasksSearched = 0;
   let missingVectors = false;
 
   for (const taskId of Object.keys(manifest.tasks)) {
+    if (taskIds && !taskIds.has(taskId)) continue;
     const entry = manifest.tasks[taskId];
     const document = readDocument(manifest.indexId, taskId);
     if (!document) continue;
@@ -89,7 +95,7 @@ export async function searchTaskIndex(
   if (!manifest) {
     throw new Error(
       `No task index "${indexId}" on this server. Build one with build_task_index first ` +
-        '(indexes live in the OS temp directory and do not survive a restart of the machine).',
+        '(once per project: it is kept in the local store and later builds only sync what changed).',
     );
   }
 
@@ -97,7 +103,7 @@ export async function searchTaskIndex(
   const perTaskLimit = options.perTaskLimit === undefined ? 3 : options.perTaskLimit;
   const warnings: string[] = [];
 
-  const { candidates, tasksSearched, missingVectors } = collectCandidates(manifest);
+  const { candidates, tasksSearched, missingVectors } = collectCandidates(manifest, options.taskIds);
   if (!candidates.length) {
     return { indexId, mode: 'lexical', query, tasksSearched, chunksSearched: 0, matches: [], warnings };
   }

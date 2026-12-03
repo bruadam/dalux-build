@@ -40,6 +40,46 @@ export interface SkippedFile {
   reason: string;
 }
 
+/**
+ * Id of the one file-area index in the persistent store that every scope of
+ * (project, file area) shares. Folder, extension and drawing filters do not
+ * change it — they narrow which files a build processes and which a search
+ * reads — so a document is downloaded and embedded once, not once per scope.
+ */
+export function fileAreaIndexIdFor(projectId: string, fileAreaId: string): string {
+  return createHash('sha256').update(`file-area:${projectId}:${fileAreaId}`).digest('hex').slice(0, 16);
+}
+
+/** The whole file area: what a file-area index holds, whatever scope asked for it. */
+export function wholeAreaScope(projectId: string, fileAreaId: string): IndexScope {
+  return {
+    projectId,
+    fileAreaId,
+    folderId: null,
+    folderPath: null,
+    recursive: true,
+    extensions: [...SUPPORTED_EXTENSIONS],
+    includeDrawings: true,
+  };
+}
+
+/** Whether a file of the whole area falls inside `scope` (given its folder subtree). */
+export function inScope(
+  file: { fileName: string; folderId: string | null; fileType: string | null },
+  scope: IndexScope,
+  subtree: Set<string> | null,
+): boolean {
+  if (subtree && !(file.folderId && subtree.has(file.folderId))) return false;
+  const extension = file.fileName.includes('.') ? file.fileName.slice(file.fileName.lastIndexOf('.')).toLowerCase() : '';
+  if (!scope.extensions.includes(extension)) return false;
+  return scope.includeDrawings || file.fileType !== 'drawing';
+}
+
+/**
+ * Hash of a narrowed scope. Not the id of a file-area index any more (see
+ * fileAreaIndexIdFor) — consistency reports still key on it, since a report
+ * over one folder is a different report from one over the whole area.
+ */
 export function indexIdFor(scope: IndexScope): string {
   const raw = [
     scope.projectId,
@@ -106,8 +146,8 @@ export async function resolveScope(client: DaluxClient, args: ScopeArgs): Promis
   };
 }
 
-/** The folder plus, when recursive, every folder beneath it. */
-async function folderSubtree(client: DaluxClient, scope: IndexScope): Promise<Set<string> | null> {
+/** The folder plus, when recursive, every folder beneath it; null when the scope has no folder. */
+export async function folderSubtree(client: DaluxClient, scope: IndexScope): Promise<Set<string> | null> {
   if (!scope.folderId) return null;
   if (!scope.recursive) return new Set([scope.folderId]);
 

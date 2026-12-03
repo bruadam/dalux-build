@@ -143,9 +143,9 @@ export const TOOLS = [
   tool({
     name: 'build_file_area_index',
     description:
-      'Build or sync the local index of a file area; later runs only process new or revised files. If complete=false, call again with the same arguments.',
+      'Build or sync the local index of a file area; later runs only process new or revised files. If complete=false, call again with the same arguments; for a large first build pass background=true and poll.',
     inputSchema: fileAreaIndex.buildFileAreaIndexInput,
-    handler: fileAreaIndex.buildFileAreaIndex,
+    handler: fileAreaIndex.buildFileAreaIndexTool,
   }),
   tool({
     name: 'search_file_area',
@@ -212,7 +212,7 @@ export const TOOLS = [
     description:
       'Build or sync the local index of a project\'s tasks (fields, history, attachments); later runs only re-embed changed tasks.',
     inputSchema: taskIndex.buildTaskIndexInput,
-    handler: taskIndex.buildTaskIndex,
+    handler: taskIndex.buildTaskIndexTool,
   }),
   tool({
     name: 'search_task_index',
@@ -242,7 +242,7 @@ export const TOOLS = [
     description:
       'Build or sync the local index of a project\'s test plans, inspection plans and forms; later runs only re-embed changed records.',
     inputSchema: recordIndex.buildRecordIndexInput,
-    handler: recordIndex.buildRecordIndex,
+    handler: recordIndex.buildRecordIndexTool,
   }),
   tool({
     name: 'search_record_index',

@@ -264,8 +264,19 @@ Details worth knowing before pointing it at a large file area:
 - **One index per file area**: `indexId` depends only on (project, file area). Folder, extension and drawing arguments to `build_file_area_index` limit which files that call processes; the same arguments to `search_file_area` limit which documents it reads. A folder-narrowed build never drops documents outside the folder.
 - **Incremental**: a file is re-downloaded only when its `contentHash`/revision changed; files that left the file area have their chunks dropped; a file moved or renamed keeps its chunks and only its folder/name are updated; files that fail to extract are recorded once and not retried until their revision changes. `refresh: true` re-processes everything, carried over as many calls as it takes.
 - **Budgeted**: each call indexes at most `maxFiles` (250) files and stops after `timeBudgetSeconds` (120), so a large file area never blows the host's tool timeout. If the result says `complete: false`, call it again with the same arguments to continue where it left off.
+- **Background first build**: a file area with thousands of documents takes hours to embed the first time. Doing that in repeated tool calls keeps a chat busy, and each pass blocks the server's other tools while it runs. Instead, call `build_file_area_index(projectId, fileAreaId, background: true)` once. This starts a separate process on your computer (`dalux-mcp index files …`) that indexes the whole file area to completion. Later calls to the build tool return that process's progress instead of building: `background.state` (`running` / `done` / `failed` / `interrupted`), `itemsInIndex`, `pending`, the last pass report and the log file. Search works throughout on whatever is already indexed. If the process is stopped, for example by a reboot, the next call reports `interrupted`. Calling with `background: true` again resumes from where it stopped. `build_task_index` and `build_record_index` accept `background: true` as well. Background builds are only available on a local stdio server, because the worker process reuses that server's Dalux credentials.
+- **From a terminal**: the same worker can be run by hand. It needs `DALUX_API_KEY` and `DALUX_BASE_URL` in the environment, plus the Mistral variables for embeddings:
+
+  ```bash
+  dalux-mcp index files   --project <projectId> --file-area <fileAreaId> [--max-file-size-mb 100] [--refresh]
+  dalux-mcp index tasks   --project <projectId>
+  dalux-mcp index records --project <projectId>
+  # from a checkout: node mcp-server/dist/cli.js index files --project … --file-area …
+  ```
+
+  It writes the same status file, so a chat that asks the build tool for this index sees the progress.
 - **Ranking**: cosine similarity over embeddings when Mistral is enabled, BM25 otherwise. BM25 scores are absolute (`raw / (raw + 3)`), not normalised to the best hit, so the top result of a query nothing matches looks weak instead of scoring a misleading 1.0.
-- **Cost**: with a key, indexing embeds every chunk once (`text-embedding-3-small`); a 250-document folder is a few million tokens of embeddings. Without one, indexing makes no API calls at all.
+- **Cost**: with a key, indexing embeds every chunk once (`mistral-embed`); a 250-document folder is a few million tokens of embeddings. Without one, indexing makes no API calls at all.
 
 This is the TypeScript counterpart of the corpus-wide RAG agent in the Python package (`python/dalux_build/ai/`), which uses Chroma and LangChain and hosts its own LLM loop. Chunk size and overlap match (1000/150) so passages read the same through either path.
 

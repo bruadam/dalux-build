@@ -1,11 +1,11 @@
 /**
- * On-disk layout of a temporary task index — the task-side sibling of
- * rag/store.ts, which holds file-area indexes.
+ * On-disk layout of a task index — one per project, in the persistent store
+ * (cachePaths.storeRoot). The task-side sibling of rag/store.ts.
  *
- *   <tmp>/dalux-mcp/task-index/<indexId>/manifest.json    scope, per-task revisions
- *   <tmp>/dalux-mcp/task-index/<indexId>/tasks/<id>.json  one task's chunks (its own
- *                                                          fields plus its change history)
- *   <tmp>/dalux-mcp/task-index/<indexId>/tasks/<id>.vec   its embeddings, Float32 little-endian
+ *   <store>/tasks/<indexId>/manifest.json    project, per-task revisions
+ *   <store>/tasks/<indexId>/tasks/<id>.json  one task's chunks (its own
+ *                                            fields plus its change history)
+ *   <store>/tasks/<indexId>/tasks/<id>.vec   its embeddings, Float32 little-endian
  *
  * One file per task (rather than one blob per index) is what makes rebuilding
  * incremental: a single edited task rewrites its own two files and leaves the
@@ -15,15 +15,13 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { taskIndexDir, taskIndexRoot } from '../cachePaths';
+import { writeJsonAtomic } from './storeIo';
 
-export const MANIFEST_VERSION = 1;
+// v2: one index per project. Task type and OData filter narrow searches, not builds.
+export const MANIFEST_VERSION = 2;
 
 export interface TaskIndexScope {
   projectId: string;
-  /** Shorthand narrowing, expands to an OData filter on data/type/typeId — see tools/taskIndex.ts. */
-  typeId: string | null;
-  /** Raw OData $filter narrowing which tasks are indexed. Takes precedence over typeId. */
-  filter: string | null;
 }
 
 /** A rendered passage of a task's text — its own fields, or one change entry. No page concept, unlike document chunks. */
@@ -86,7 +84,7 @@ export function readManifest(indexId: string): TaskIndexManifest | null {
 }
 
 export function writeManifest(manifest: TaskIndexManifest): void {
-  writeFileSync(manifestPath(manifest.indexId), JSON.stringify(manifest, null, 2), 'utf-8');
+  writeJsonAtomic(manifestPath(manifest.indexId), manifest);
 }
 
 export function writeDocument(indexId: string, task: IndexedTask, vectors: number[][] | null): void {

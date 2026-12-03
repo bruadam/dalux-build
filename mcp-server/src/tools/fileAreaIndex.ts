@@ -1,25 +1,25 @@
 /**
- * Cross-document search: a temporary RAG index over a Dalux file area.
+ * Cross-document search: a local RAG index over a Dalux file area.
  *
- * `build_file_area_index` downloads, extracts and embeds the readable
- * documents in a (file area, folder) scope into a disposable index in the OS
- * temp directory; `search_file_area` then answers "which documents say
- * something about X" across all of them at once. The reasoning stays with the
- * calling agent — these tools return cited passages, not an answer.
+ * `build_file_area_index` keeps one index per file area in the persistent local
+ * store: the first call downloads, extracts and embeds the readable documents,
+ * later calls only sync files that are new or revised in Dalux. A folder or
+ * extension filter narrows what a call processes and what `search_file_area`
+ * reads, never which index is used. The reasoning stays with the calling
+ * agent — these tools return cited passages, not an answer.
  */
 
 import { z } from 'zod';
 import type { DaluxClient } from 'dalux-build-api';
-import { SUPPORTED_EXTENSIONS } from '../extract';
 import { buildIndex } from '../rag/build';
-import { indexIdFor, resolveScope } from '../rag/scope';
-import { searchIndex } from '../rag/search';
+import { fileAreaIndexIdFor, folderSubtree, inScope, resolveScope } from '../rag/scope';
+import { searchIndex, type IndexSearchOptions } from '../rag/search';
 import { dropIndex, listIndexes, readManifest } from '../rag/store';
 
 const scopeShape = {
   projectId: z.string(),
   fileAreaId: z.string().describe('The file area ID to index.'),
-  folderId: z.string().optional().describe('Restrict to one folder (omit to index the whole file area).'),
+  folderId: z.string().optional().describe('Only process this folder in this call (omit for the whole file area).'),
   folderPath: z
     .string()
     .optional().describe('Folder path, e.g. "Files/4_Design". Alternative to folderId.'),
@@ -50,7 +50,7 @@ export const buildFileAreaIndexInput = z.object({
     .min(10)
     .max(900)
     .optional().describe('Time budget per call (default 120).'),
-  refresh: z.boolean().optional().describe('Rebuild everything.'),
+  refresh: z.boolean().optional().describe('Re-process every document, even unchanged ones.'),
 });
 export type BuildFileAreaIndexInput = z.infer<typeof buildFileAreaIndexInput>;
 
@@ -69,7 +69,7 @@ export async function buildFileAreaIndex(client: DaluxClient, args: BuildFileAre
     // what was left out, not every name (buildIndex already groups them).
     failed: report.failed.slice(0, 20),
     nextStep: report.complete
-      ? `Search it with search_file_area (indexId "${report.indexId}").`
+      ? `Search it with search_file_area (indexId "${report.indexId}"). Call build_file_area_index again later to pick up new or revised files only.`
       : 'Call build_file_area_index again with the same arguments to index the remaining files.',
   };
 }
@@ -81,13 +81,13 @@ export const searchFileAreaInput = z.object({
   indexId: z
     .string()
     .optional().describe('From build_file_area_index; or give the scope instead.'),
-  projectId: z.string().optional().describe('Or address the index by scope.'),
+  projectId: z.string().optional().describe('Or address the index by project + file area.'),
   fileAreaId: z.string().optional(),
-  folderId: z.string().optional(),
+  folderId: z.string().optional().describe('Only this folder.'),
   folderPath: z.string().optional(),
-  recursive: z.boolean().optional().describe('As at build time (default true).'),
-  extensions: z.array(z.string()).optional().describe('As at build time.'),
-  includeDrawings: z.boolean().optional().describe('As at build time (default true).'),
+  recursive: z.boolean().optional().describe('Include subfolders (default true).'),
+  extensions: z.array(z.string()).optional().describe('Only these extensions.'),
+  includeDrawings: z.boolean().optional().describe('Default true.'),
   topK: z.number().int().min(1).max(50).optional().describe('Max passages to return (default 8).'),
   perFileLimit: z
     .number()
@@ -103,22 +103,41 @@ export const searchFileAreaInput = z.object({
 export type SearchFileAreaInput = z.infer<typeof searchFileAreaInput>;
 
 export async function searchFileArea(client: DaluxClient, args: SearchFileAreaInput) {
+  const narrowed =
+    args.folderId !== undefined ||
+    args.folderPath !== undefined ||
+    args.extensions !== undefined ||
+    args.includeDrawings === false;
+
   let indexId = args.indexId;
+  let projectId = args.projectId;
+  let fileAreaId = args.fileAreaId;
+  if (indexId && narrowed && (!projectId || !fileAreaId)) {
+    // The index knows its own file area; a folder filter needs it to resolve the subtree.
+    const scope = readManifest(indexId)?.scope;
+    projectId ??= scope?.projectId;
+    fileAreaId ??= scope?.fileAreaId;
+  }
   if (!indexId) {
-    if (!args.projectId || !args.fileAreaId) {
-      throw new Error('Pass either indexId, or projectId + fileAreaId to address the index by scope.');
+    if (!projectId || !fileAreaId) {
+      throw new Error('Pass either indexId, or projectId + fileAreaId to address the index.');
     }
-    indexId = indexIdFor(
-      await resolveScope(client, {
-        projectId: args.projectId,
-        fileAreaId: args.fileAreaId,
-        folderId: args.folderId,
-        folderPath: args.folderPath,
-        recursive: args.recursive,
-        extensions: args.extensions,
-        includeDrawings: args.includeDrawings,
-      }),
-    );
+    indexId = fileAreaIndexIdFor(projectId, fileAreaId);
+  }
+
+  let include: IndexSearchOptions['include'];
+  if (narrowed && projectId && fileAreaId) {
+    const scope = await resolveScope(client, {
+      projectId,
+      fileAreaId,
+      folderId: args.folderId,
+      folderPath: args.folderPath,
+      recursive: args.recursive,
+      extensions: args.extensions,
+      includeDrawings: args.includeDrawings,
+    });
+    const subtree = await folderSubtree(client, scope);
+    include = (entry) => inScope(entry, scope, subtree);
   }
 
   const result = await searchIndex(indexId, args.query, {
@@ -126,6 +145,7 @@ export async function searchFileArea(client: DaluxClient, args: SearchFileAreaIn
     perFileLimit: args.perFileLimit,
     fileNameContains: args.fileNameContains,
     fileIds: args.fileIds,
+    include,
   });
 
   const manifest = readManifest(indexId);

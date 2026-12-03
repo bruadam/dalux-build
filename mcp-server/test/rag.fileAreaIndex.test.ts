@@ -1,11 +1,11 @@
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { DaluxClient } from 'dalux-build-api';
 
 import * as fileAreaIndex from '../src/tools/fileAreaIndex';
-import { indexIdFor, normalizeExtensions, resolveScope } from '../src/rag/scope';
-import { MANIFEST_VERSION, readManifest, summarizeSkips } from '../src/rag/store';
+import { fileAreaIndexIdFor, indexIdFor, normalizeExtensions, resolveScope } from '../src/rag/scope';
+import { readManifest, summarizeSkips } from '../src/rag/store';
 import { ragIndexDir } from '../src/cachePaths';
 import { paragraph, writeDocx, writeXlsx } from './fixtures/office';
 
@@ -271,40 +271,17 @@ describe('file-area index', () => {
 
       // Flushes happen every 10 indexed files: a build killed after the 10th
       // still finds those 10 on the next pass instead of starting over.
-      const indexId = indexIdFor(await resolveScope(client, { ...scopeArgs, fileAreaId: 'fa-flush' }));
-      const manifest = readManifest(indexId);
+      const manifest = readManifest(fileAreaIndexIdFor('p1', 'fa-flush'));
       expect(Object.keys(manifest?.files ?? {})).toHaveLength(12);
     });
 
-    it('migrates a v1 manifest rather than throwing the index away', async () => {
+    it('lives in the persistent store, not in the disposable cache', async () => {
       const { client } = fakeClient([{ fileId: 'f1', fileName: 'contract.docx', source: contract }]);
-      const built = await fileAreaIndex.buildFileAreaIndex(client, { ...scopeArgs, fileAreaId: 'fa-v1' });
+      const built = await fileAreaIndex.buildFileAreaIndex(client, { ...scopeArgs, fileAreaId: 'fa-store' });
 
-      // Rewrite the manifest in the old shape: version 1, one entry per skip.
-      const manifestFile = path.join(ragIndexDir(built.indexId), 'manifest.json');
-      const stored = JSON.parse(readFileSync(manifestFile, 'utf-8'));
-      writeFileSync(
-        manifestFile,
-        JSON.stringify({
-          ...stored,
-          version: 1,
-          skipped: [{ fileId: 'x', fileName: 'old.dwg', reason: 'unsupported file type (.dwg)' }],
-        }),
-      );
-
-      const migrated = readManifest(built.indexId);
-
-      expect(migrated?.version).toBe(MANIFEST_VERSION);
-      expect(migrated?.skipped).toEqual([
-        { reason: 'unsupported file type (.dwg)', count: 1, examples: ['old.dwg'] },
-      ]);
-      // And the documents it indexed are still searchable, not re-downloaded.
-      const result = await fileAreaIndex.searchFileArea(client, {
-        ...scopeArgs,
-        fileAreaId: 'fa-v1',
-        query: 'fire rating EI60',
-      });
-      expect(result.matches[0].fileName).toBe('contract.docx');
+      expect(ragIndexDir(built.indexId)).toBe(path.join(cache, 'store', 'files', built.indexId));
+      // The downloaded original is gone once its text is extracted.
+      expect(existsSync(path.join(cache, 'rag-src', built.indexId, 'f1.docx'))).toBe(false);
     });
 
     it('summarizeSkips groups by reason and keeps five examples', () => {
@@ -319,14 +296,109 @@ describe('file-area index', () => {
     });
   });
 
+  describe('one index per file area', () => {
+    const twoFolders = () =>
+      fakeClient(
+        [
+          { fileId: 'f1', fileName: 'contract.docx', folderId: 'sub', source: contract },
+          { fileId: 'f2', fileName: 'budget.xlsx', folderId: 'elsewhere', source: budget },
+        ],
+        [
+          { folderId: 'sub', parentFolderId: 'root' },
+          { folderId: 'elsewhere', parentFolderId: 'root' },
+        ],
+      );
+
+    it('reuses a folder build when the whole area is built later', async () => {
+      const area = { ...scopeArgs, fileAreaId: 'fa-reuse-folder' };
+      const folderBuild = twoFolders();
+      const first = await fileAreaIndex.buildFileAreaIndex(folderBuild.client, { ...area, folderId: 'sub' });
+      expect(first.filesIndexedThisPass).toBe(1);
+
+      const wholeBuild = twoFolders();
+      const whole = await fileAreaIndex.buildFileAreaIndex(wholeBuild.client, area);
+
+      expect(whole.indexId).toBe(first.indexId);
+      expect(whole.filesIndexedThisPass).toBe(1);
+      expect(whole.filesReused).toBe(1);
+      expect(wholeBuild.downloadFileFromLink).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not drop documents outside the folder a later build is narrowed to', async () => {
+      const area = { ...scopeArgs, fileAreaId: 'fa-keep-outside' };
+      await fileAreaIndex.buildFileAreaIndex(twoFolders().client, area);
+
+      const narrowed = await fileAreaIndex.buildFileAreaIndex(twoFolders().client, { ...area, folderId: 'sub' });
+
+      expect(narrowed.filesRemoved).toBe(0);
+      expect(narrowed.filesInScope).toBe(1);
+      expect(narrowed.filesInIndex).toBe(2);
+    });
+
+    it('narrows a search by folder and extension without another index', async () => {
+      const area = { ...scopeArgs, fileAreaId: 'fa-narrow' };
+      const { client } = twoFolders();
+      await fileAreaIndex.buildFileAreaIndex(client, area);
+
+      const everywhere = await fileAreaIndex.searchFileArea(client, { ...area, query: 'concrete fire rating' });
+      expect(everywhere.filesSearched).toBe(2);
+
+      const inFolder = await fileAreaIndex.searchFileArea(client, { ...area, folderId: 'sub', query: 'concrete fire rating' });
+      expect(inFolder.filesSearched).toBe(1);
+      expect(inFolder.matches.every((match) => match.fileName === 'contract.docx')).toBe(true);
+
+      const spreadsheets = await fileAreaIndex.searchFileArea(client, {
+        indexId: everywhere.indexId,
+        extensions: ['.xlsx'],
+        query: 'concrete',
+      });
+      expect(spreadsheets.filesSearched).toBe(1);
+      expect(spreadsheets.matches[0].fileName).toBe('budget.xlsx');
+    });
+
+    it('carries a refresh across budgeted passes instead of restarting or dropping it', async () => {
+      const files = Array.from({ length: 3 }, (_, i) => ({ fileId: `r${i}`, fileName: `doc${i}.docx`, source: contract }));
+      const area = { ...scopeArgs, fileAreaId: 'fa-refresh' };
+      await fileAreaIndex.buildFileAreaIndex(fakeClient(files).client, area);
+
+      const pass1 = await fileAreaIndex.buildFileAreaIndex(fakeClient(files).client, { ...area, refresh: true, maxFiles: 2 });
+      expect(pass1.filesIndexedThisPass).toBe(2);
+      expect(pass1.complete).toBe(false);
+
+      // Same arguments, refresh still true: continues with the one file left.
+      const pass2 = await fileAreaIndex.buildFileAreaIndex(fakeClient(files).client, { ...area, refresh: true, maxFiles: 2 });
+      expect(pass2.filesIndexedThisPass).toBe(1);
+      expect(pass2.complete).toBe(true);
+      expect(readManifest(pass2.indexId)?.refreshPending).toBeUndefined();
+
+      const sync = await fileAreaIndex.buildFileAreaIndex(fakeClient(files).client, area);
+      expect(sync.filesIndexedThisPass).toBe(0);
+    });
+
+    it('refuses to build while another live process holds the index', async () => {
+      const area = { ...scopeArgs, fileAreaId: 'fa-locked' };
+      const lock = path.join(ragIndexDir(fileAreaIndexIdFor('p1', 'fa-locked')), '.build.lock');
+      // The parent of the test runner is alive for the whole test.
+      writeFileSync(lock, JSON.stringify({ pid: process.ppid, startedAt: new Date().toISOString() }));
+
+      await expect(fileAreaIndex.buildFileAreaIndex(twoFolders().client, area)).rejects.toThrow(/Another process/);
+
+      // A lock left behind by a process that no longer exists is taken over.
+      writeFileSync(lock, JSON.stringify({ pid: 2 ** 22 + 12345, startedAt: new Date().toISOString() }));
+      const built = await fileAreaIndex.buildFileAreaIndex(twoFolders().client, area);
+      expect(built.filesIndexedThisPass).toBe(2);
+      expect(existsSync(lock)).toBe(false);
+    });
+  });
+
   describe('scope', () => {
-    it('hashes the same scope to the same index id, and different scopes apart', async () => {
+    it('maps every scope of a file area to the same index', async () => {
       const { client } = fakeClient([]);
       const base = await resolveScope(client, scopeArgs);
-      const same = await resolveScope(client, { ...scopeArgs, recursive: true });
       const folderScoped = await resolveScope(client, { ...scopeArgs, folderId: 'sub' });
 
-      expect(indexIdFor(base)).toBe(indexIdFor(same));
+      expect(fileAreaIndexIdFor('p1', 'fa1')).not.toBe(fileAreaIndexIdFor('p1', 'fa2'));
+      // indexIdFor still tells scopes apart: consistency reports key on it.
       expect(indexIdFor(base)).not.toBe(indexIdFor(folderScoped));
     });
 

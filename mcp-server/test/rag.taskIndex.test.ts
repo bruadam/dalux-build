@@ -11,6 +11,7 @@ interface FakeTask {
   subject: string;
   usage?: string;
   status?: string;
+  type?: { typeId: string; name: string };
 }
 
 interface FakeChange {
@@ -31,10 +32,14 @@ function fakeClient(
   attachments: FakeAttachment[] = [],
   downloadFileFromLink: jest.Mock = jest.fn(),
 ) {
-  const getProjectTasks = jest.fn(async (_projectId: string, _params: Record<string, unknown>) => ({
-    items: tasksList.map((task) => ({ data: { ...task } })),
-    metadata: { totalRemainingItems: 0 },
-  }));
+  // Honours the one OData clause Dalux accepts, data/type/typeId eq '<id>'.
+  const getProjectTasks = jest.fn(async (_projectId: string, params: Record<string, unknown>) => {
+    const typeId = /eq '(.*)'$/.exec(String(params.$filter ?? ''))?.[1]?.replace(/''/g, "'");
+    return {
+      items: tasksList.filter((task) => !typeId || task.type?.typeId === typeId).map((task) => ({ data: { ...task } })),
+      metadata: { totalRemainingItems: 0 },
+    };
+  });
   const getProjectTaskChanges = jest.fn(async () => ({
     items: changes,
     metadata: { totalRemainingItems: 0 },
@@ -157,12 +162,39 @@ describe('task index', () => {
     expect(result.tasksSearched).toBe(1);
   });
 
-  it('expands typeId into an OData filter, same as list_project_tasks', async () => {
-    const { client, getProjectTasks } = fakeClient([{ taskId: 't1', subject: 'Inspection' }]);
+  it('indexes the whole project once and narrows by task type at search time', async () => {
+    const { client, getProjectTasks } = fakeClient([
+      { taskId: 't1', subject: 'Crack in beam B12', type: { typeId: "ty'1", name: 'Safety' } },
+      { taskId: 't2', subject: 'Crack in facade panel', type: { typeId: 'ty2', name: 'Quality' } },
+    ]);
 
-    await taskIndex.buildTaskIndex(client, { projectId: 'p-type', typeId: "ty'1" });
+    const built = await taskIndex.buildTaskIndex(client, { projectId: 'p-type' });
+    expect(built.taskCount).toBe(2);
+    // The build itself sends no filter: every task lands in the one index.
+    expect(getProjectTasks).toHaveBeenCalledWith('p-type', {});
 
-    expect(getProjectTasks).toHaveBeenCalledWith('p-type', { $filter: "data/type/typeId eq 'ty''1'" });
+    const result = await taskIndex.searchTaskIndex(client, { projectId: 'p-type', typeId: "ty'1", query: 'crack' });
+
+    // Same OData expansion as list_project_tasks, quotes escaped.
+    expect(getProjectTasks).toHaveBeenLastCalledWith('p-type', { $filter: "data/type/typeId eq 'ty''1'" });
+    expect(result.tasksSearched).toBe(1);
+    expect(result.matches.map((match) => match.taskId)).toEqual(['t1']);
+  });
+
+  it('narrows a search by conditions on the task JSON', async () => {
+    const { client } = fakeClient([
+      { taskId: 't1', subject: 'Crack in beam B12', status: 'Open' },
+      { taskId: 't2', subject: 'Crack in facade panel', status: 'Closed' },
+    ]);
+    await taskIndex.buildTaskIndex(client, { projectId: 'p-conditions' });
+
+    const result = await taskIndex.searchTaskIndex(client, {
+      projectId: 'p-conditions',
+      conditions: [{ field: 'status', op: 'eq', value: 'Closed' }],
+      query: 'crack',
+    });
+
+    expect(result.matches.map((match) => match.taskId)).toEqual(['t2']);
   });
 
   it('lists and drops indexes without touching Dalux', async () => {

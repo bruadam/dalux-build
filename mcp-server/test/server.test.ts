@@ -15,8 +15,9 @@ async function connectedClient(
   return client;
 }
 
-// Measured: default 21,419, all toolsets 39,796 (68k for all tools before toolsets and compaction).
-const DEFAULT_BUDGET = 22_500;
+// Measured: default 23,110, all toolsets 41,487 (68k for all tools before toolsets and compaction).
+// The default grew by ~1,700 with build_record_index/search_record_index and the search-time filters.
+const DEFAULT_BUDGET = 24_300;
 const ALL_BUDGET = 41_800;
 
 describe('tools/list schemas', () => {
@@ -62,8 +63,8 @@ describe('tools/list schemas', () => {
 });
 
 describe('TOOLS registry', () => {
-  it('has 68 tools with unique names', () => {
-    expect(TOOLS).toHaveLength(68);
+  it('has 70 tools with unique names', () => {
+    expect(TOOLS).toHaveLength(70);
     const names = TOOLS.map((t) => t.name);
     expect(new Set(names).size).toBe(names.length);
   });

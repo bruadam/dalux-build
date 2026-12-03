@@ -1,22 +1,35 @@
 /**
- * Incremental build of a temporary file-area index.
+ * Incremental sync of a file-area index in the persistent store.
+ *
+ * There is one index per (project, file area). The first build downloads,
+ * extracts and embeds every readable document once; every later build lists the
+ * file area, re-processes only the files whose revision changed (new uploads,
+ * new revisions), and drops files that were deleted in Dalux. A folder,
+ * extension or drawing filter limits which files *this* call processes, but
+ * they land in the same index, so a later whole-area build reuses them.
  *
  * Designed to be called repeatedly: each pass works within a time budget, so a
  * 400-document file area is indexed over several tool calls instead of one that
- * blows the host's timeout. Files whose revision is unchanged since the last
- * pass are reused untouched, so the second call is cheap and a later call after
- * new uploads only pays for what changed.
+ * blows the host's timeout.
  */
 
-import { mkdirSync, rmSync, statSync } from 'node:fs';
+import { rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type { DaluxClient } from 'dalux-build-api';
-import { pruneStaleIndexes, ragIndexDir } from '../cachePaths';
+import { ragIndexDir, ragSourceDir } from '../cachePaths';
 import { pool } from '../concurrency';
 import { extractDocument } from '../extract';
 import { semanticRankingWarning } from '../mistral';
 import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL, embedTexts, embeddingsAvailable } from '../search/rank';
-import { indexIdFor, listIndexableFiles, type IndexScope, type IndexableFile } from './scope';
+import {
+  fileAreaIndexIdFor,
+  folderSubtree,
+  inScope,
+  listIndexableFiles,
+  wholeAreaScope,
+  type IndexScope,
+  type IndexableFile,
+} from './scope';
 import {
   MANIFEST_VERSION,
   deleteDocument,
@@ -28,9 +41,7 @@ import {
   type IndexManifest,
   type SkipSummary,
 } from './store';
-
-/** Indexes nobody has touched for a week are deleted on the next build. */
-const STALE_INDEX_MS = 7 * 24 * 60 * 60 * 1000;
+import { withIndexLock } from './storeIo';
 
 /** Guard against one enormous document dominating the index (and the embedding bill). */
 const MAX_CHUNKS_PER_FILE = 1500;
@@ -60,7 +71,10 @@ export interface BuildReport {
   /** False when the time/file budget ran out — call the tool again to continue. */
   complete: boolean;
   mode: 'embeddings' | 'lexical';
+  /** Readable files in the requested scope (the whole area unless narrowed). */
   filesInScope: number;
+  /** Documents the file-area index holds in total, across every scope built so far. */
+  filesInIndex: number;
   filesIndexedThisPass: number;
   filesReused: number;
   filesPending: number;
@@ -70,12 +84,6 @@ export interface BuildReport {
   failed: FailedFile[];
   warnings: string[];
   elapsedSeconds: number;
-}
-
-function sourceDir(indexId: string): string {
-  const dir = path.join(ragIndexDir(indexId), 'src');
-  mkdirSync(dir, { recursive: true });
-  return dir;
 }
 
 /** Download one file of `scope` into `directory`, returning the local path. */
@@ -109,15 +117,25 @@ export async function buildIndex(
   scope: IndexScope,
   options: BuildOptions = {},
 ): Promise<BuildReport> {
+  const indexId = fileAreaIndexIdFor(scope.projectId, scope.fileAreaId);
+  return withIndexLock(ragIndexDir(indexId), `the index of file area ${scope.fileAreaId}`, () =>
+    syncIndex(client, scope, indexId, options),
+  );
+}
+
+async function syncIndex(
+  client: DaluxClient,
+  scope: IndexScope,
+  indexId: string,
+  options: BuildOptions,
+): Promise<BuildReport> {
   const startedAt = Date.now();
   const maxFiles = options.maxFiles ?? 250;
   const maxFileSizeBytes = (options.maxFileSizeMb ?? 60) * 1024 * 1024;
   const budgetMs = (options.timeBudgetSeconds ?? 120) * 1000;
   const concurrency = Math.max(1, Math.min(options.concurrency ?? 4, 8));
 
-  pruneStaleIndexes(STALE_INDEX_MS);
-
-  const indexId = indexIdFor(scope);
+  const area = wholeAreaScope(scope.projectId, scope.fileAreaId);
   const warnings: string[] = [];
   const useEmbeddings = embeddingsAvailable();
 
@@ -125,7 +143,7 @@ export async function buildIndex(
   const manifest: IndexManifest = existing ?? {
     version: MANIFEST_VERSION,
     indexId,
-    scope,
+    scope: area,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     embedding: useEmbeddings ? { model: EMBEDDING_MODEL, dimensions: EMBEDDING_DIMENSIONS } : null,
@@ -134,32 +152,44 @@ export async function buildIndex(
     failed: [],
   };
 
-  // An index built without a key holds no vectors; once a key appears, the
-  // documents have to be re-embedded before semantic search can use them.
-  let refresh = options.refresh ?? false;
+  // A refresh (asked for, or forced by an embedding change) can take several
+  // budgeted passes. It is recorded in the manifest as the list of documents
+  // still to re-process rather than applied per call, so passes 2..n continue
+  // the refresh instead of either restarting it or forgetting the documents
+  // pass 1 did not reach.
+  const startRefresh = () => {
+    manifest.refreshPending ??= Object.keys(manifest.files);
+  };
+  if (options.refresh) startRefresh();
   if (existing?.embedding && useEmbeddings && existing.embedding.model !== EMBEDDING_MODEL) {
     for (const id of Object.keys(manifest.files)) {
       deleteDocument(indexId, id);
     }
     manifest.files = {};
-    refresh = true;
     warnings.push('Embedding model changed — re-embedding the index with Mistral.');
   }
+  // An index built without a key holds no vectors; once a key appears, the
+  // documents have to be re-embedded before semantic search can use them.
   if (existing && useEmbeddings && !existing.embedding) {
-    refresh = true;
+    startRefresh();
     warnings.push('Semantic ranking is now on — re-embedding the index so semantic search can use it.');
   }
+  const stale = new Set(manifest.refreshPending ?? []);
   const rankingWarning = semanticRankingWarning(Boolean(existing?.embedding));
   if (rankingWarning) warnings.push(rankingWarning);
   if (useEmbeddings) {
     manifest.embedding = { model: EMBEDDING_MODEL, dimensions: EMBEDDING_DIMENSIONS };
   }
 
-  const { files, skipped } = await listIndexableFiles(client, scope);
-  manifest.scope = scope;
+  // The whole area is listed on every pass (metadata only, no downloads): it is
+  // what tells a deleted file from one merely outside the requested folder.
+  const { files: areaFiles, skipped } = await listIndexableFiles(client, area);
+  const subtree = await folderSubtree(client, scope);
+  const files = areaFiles.filter((file) => inScope(file, scope, subtree));
+  manifest.scope = area;
   manifest.skipped = summarizeSkips(skipped);
 
-  const liveIds = new Set(files.map((file) => file.fileId));
+  const liveIds = new Set(areaFiles.map((file) => file.fileId));
   let filesRemoved = 0;
   for (const fileId of Object.keys(manifest.files)) {
     if (liveIds.has(fileId)) continue;
@@ -167,19 +197,28 @@ export async function buildIndex(
     delete manifest.files[fileId];
     filesRemoved += 1;
   }
+  // A file moved to another folder (or renamed) keeps its revision, so it is
+  // not re-embedded — but search filters on folder and name, so those follow.
+  for (const file of areaFiles) {
+    const entry = manifest.files[file.fileId];
+    if (!entry || entry.revisionKey !== file.revisionKey) continue;
+    entry.folderId = file.folderId;
+    entry.fileType = file.fileType;
+    entry.fileName = file.fileName;
+  }
 
   // A file that failed to extract (corrupt, password-protected, an .xlsx that
   // is really a renamed .xls) is not retried until its revision changes —
   // otherwise every later pass would rediscover it and the index would never
   // report itself complete.
-  const failedBefore = new Map(manifest.failed.map((entry) => [entry.fileId, entry]));
-  const dirty = files.filter((file) => {
-    if (refresh) return true;
+  const needsWork = (file: IndexableFile, failures: Map<string, FailedFile>): boolean => {
     const entry = manifest.files[file.fileId];
-    if (entry && entry.revisionKey === file.revisionKey) return false;
-    const failure = failedBefore.get(file.fileId);
+    if (entry && entry.revisionKey === file.revisionKey) return stale.has(file.fileId);
+    const failure = failures.get(file.fileId);
     return !failure || failure.revisionKey !== file.revisionKey;
-  });
+  };
+  const failedBefore = new Map(manifest.failed.map((entry) => [entry.fileId, entry]));
+  const dirty = files.filter((file) => needsWork(file, failedBefore));
   const budgeted = dirty.slice(0, maxFiles);
 
   const failed: FailedFile[] = [];
@@ -195,6 +234,9 @@ export async function buildIndex(
   const outOfTime = () => Date.now() - startedAt > budgetMs;
 
   await pool(budgeted, concurrency, outOfTime, async (file) => {
+    // Whatever happens to it below (re-indexed, skipped, failed), this file has
+    // had its turn in the refresh; it must not keep the refresh open forever.
+    stale.delete(file.fileId);
     if (file.fileSize !== null && file.fileSize > maxFileSizeBytes) {
       sizeSkipped.push({
         fileId: file.fileId,
@@ -206,7 +248,7 @@ export async function buildIndex(
 
     let localPath: string | null = null;
     try {
-      localPath = await downloadSource(client, scope, sourceDir(indexId), file);
+      localPath = await downloadSource(client, scope, ragSourceDir(indexId), file);
       if (statSync(localPath).size > maxFileSizeBytes) {
         sizeSkipped.push({
           fileId: file.fileId,
@@ -237,6 +279,8 @@ export async function buildIndex(
       writtenThisPass.add(file.fileId);
       manifest.files[file.fileId] = {
         fileName: file.fileName,
+        folderId: file.folderId,
+        fileType: file.fileType,
         revisionKey: file.revisionKey,
         format: extraction.format,
         chunkCount: chunks.length,
@@ -288,12 +332,19 @@ export async function buildIndex(
     ...failed,
   ];
 
-  const indexedIds = new Set(Object.keys(manifest.files));
-  const failedIds = new Set(manifest.failed.map((entry) => entry.fileId));
+  // Pending = still needs work by the same rule that picked this pass's files:
+  // new, revised in Dalux since it was indexed, or stale under a refresh.
+  const failedAfter = new Map(manifest.failed.map((entry) => [entry.fileId, entry]));
   const skippedIds = new Set(sizeSkipped.map((entry) => entry.fileId));
-  const filesPending = files.filter(
-    (file) => !indexedIds.has(file.fileId) && !failedIds.has(file.fileId) && !skippedIds.has(file.fileId),
-  ).length;
+  const filesPending = files.filter((file) => !skippedIds.has(file.fileId) && needsWork(file, failedAfter)).length;
+
+  // The refresh is over once every document it covered was re-processed (or
+  // has left the file area).
+  if (manifest.refreshPending) {
+    const remaining = [...stale].filter((fileId) => Object.hasOwn(manifest.files, fileId));
+    if (remaining.length) manifest.refreshPending = remaining;
+    else delete manifest.refreshPending;
+  }
 
   manifest.updatedAt = new Date().toISOString();
   writeManifest(manifest);
@@ -312,6 +363,7 @@ export async function buildIndex(
     complete,
     mode: useEmbeddings ? 'embeddings' : 'lexical',
     filesInScope: files.length,
+    filesInIndex: Object.keys(manifest.files).length,
     filesIndexedThisPass: indexedThisPass,
     filesReused: files.length - dirty.length,
     filesPending,

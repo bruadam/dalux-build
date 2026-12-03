@@ -57,6 +57,8 @@ export const TOOLSETS = {
     'search_task_index',
     'list_task_indexes',
     'drop_task_index',
+    'build_record_index',
+    'search_record_index',
   ],
   consistency: [
     'check_document_consistency',
@@ -102,7 +104,7 @@ export const TOOLSET_SUMMARIES: Record<Toolset, string> = {
   forms: 'forms',
   quality: 'test plans, registrations, inspection plans',
   scheduling: 'work packages, version sets',
-  search: 'local cross-document and cross-task search indexes',
+  search: 'persistent local search indexes over documents, tasks, test/inspection plans and forms',
   consistency: 'contradictions between documents of a file area',
   docs: 'reference-docs corpus search (laws, standards, guidelines)',
   ifc: 'IFC model analysis, clash, volumes, diff, property editing, 3D viewer',

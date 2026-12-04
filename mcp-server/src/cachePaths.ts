@@ -35,30 +35,80 @@ export function derivedDirFor(fileId: string): string {
   return dir;
 }
 
-/** Root under which every temporary file-area index lives (one sub-directory per index). */
-export function ragRoot(): string {
-  const dir = path.join(mcpCacheRoot(), 'rag');
+/**
+ * Root of the persistent local vector store: one index per file area, one per
+ * project's tasks, one per project's quality/form records.
+ *
+ * Persistent (under the user's home, not the OS temp directory) and never
+ * pruned by age, because these indexes are expensive to build — a full file
+ * area is downloaded, extracted and embedded once — and every later build only
+ * syncs what changed in Dalux since. Losing them on reboot, or after a week of
+ * not being queried, would mean paying for that first build again.
+ *
+ * `DALUX_MCP_STORE_DIR` overrides it directly; `DALUX_MCP_CACHE_DIR` is honoured
+ * too (as `<cache>/store`) so tests that redirect the whole cache keep the
+ * store isolated without extra setup.
+ */
+export function storeRoot(): string {
+  const explicit = process.env.DALUX_MCP_STORE_DIR;
+  const cache = process.env.DALUX_MCP_CACHE_DIR;
+  const dir = explicit
+    ? path.resolve(explicit)
+    : path.join(cache ? path.resolve(cache) : path.join(homedir(), '.dalux-mcp'), 'store');
   mkdirSync(dir, { recursive: true });
   return dir;
 }
 
-/** Directory holding a single temporary index's manifest and per-document chunks/vectors. */
+/** Root under which every file-area index lives (one sub-directory per project + file area). */
+export function ragRoot(): string {
+  const dir = path.join(storeRoot(), 'files');
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/** Directory holding a single file-area index's manifest and per-document chunks/vectors. */
 export function ragIndexDir(indexId: string): string {
   const dir = path.join(ragRoot(), indexId);
   mkdirSync(dir, { recursive: true });
   return dir;
 }
 
-/** Root under which every temporary task index lives (see rag/taskStore.ts). */
-export function taskIndexRoot(): string {
-  const dir = path.join(mcpCacheRoot(), 'task-index');
+/**
+ * Scratch directory for the originals a file-area build downloads. Kept in the
+ * disposable cache rather than the persistent store: each original is deleted
+ * as soon as its text is extracted, and a crash mid-build should not leave
+ * copies of project documents in the user's home directory.
+ */
+export function ragSourceDir(indexId: string): string {
+  const dir = path.join(mcpCacheRoot(), 'rag-src', indexId);
   mkdirSync(dir, { recursive: true });
   return dir;
 }
 
-/** Directory holding a single temporary task index's manifest and per-task chunks/vectors. */
+/** Root under which every task index lives (see rag/taskStore.ts), one per project. */
+export function taskIndexRoot(): string {
+  const dir = path.join(storeRoot(), 'tasks');
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/** Directory holding a single task index's manifest and per-task chunks/vectors. */
 export function taskIndexDir(indexId: string): string {
   const dir = path.join(taskIndexRoot(), indexId);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/** Root under which every record index lives (see rag/records.ts), one per project. */
+export function recordIndexRoot(): string {
+  const dir = path.join(storeRoot(), 'records');
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/** Directory holding a single record index's manifest and per-record chunks/vectors. */
+export function recordIndexDir(indexId: string): string {
+  const dir = path.join(recordIndexRoot(), indexId);
   mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -128,15 +178,13 @@ export function clashRulesPath(): string {
 }
 
 /**
- * Delete index directories untouched for longer than `maxAgeMs`, under `root`
- * (defaulting to the file-area index root; pass `taskIndexRoot()` to prune task
- * indexes instead).
+ * Delete directories under `root` untouched for longer than `maxAgeMs`.
  *
- * These indexes are caches of project data living in the OS temp directory;
- * pruning on every build keeps a long-running server from accumulating stale
- * copies nobody is querying any more.
+ * Used for the disposable caches (consistency reports, the docs index). The
+ * persistent store above is deliberately never pruned by age: dropping an index
+ * is an explicit `drop_*_index` call.
  */
-export function pruneStaleIndexes(maxAgeMs: number, now: number = Date.now(), root: string = ragRoot()): string[] {
+export function pruneStaleIndexes(maxAgeMs: number, now: number, root: string): string[] {
   const pruned: string[] = [];
   let entries: string[];
   try {

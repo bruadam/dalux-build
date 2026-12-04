@@ -1,9 +1,10 @@
 /**
- * On-disk layout of a temporary file-area index.
+ * On-disk layout of a file-area index — one per (project, file area), in the
+ * persistent store (cachePaths.storeRoot).
  *
- *   <tmp>/dalux-mcp/rag/<indexId>/manifest.json   scope, per-file revisions, skips
- *   <tmp>/dalux-mcp/rag/<indexId>/docs/<id>.json  one file's chunks
- *   <tmp>/dalux-mcp/rag/<indexId>/docs/<id>.vec   its embeddings, Float32 little-endian
+ *   <store>/files/<indexId>/manifest.json   scope, per-file revisions, skips
+ *   <store>/files/<indexId>/docs/<id>.json  one file's chunks
+ *   <store>/files/<indexId>/docs/<id>.vec   its embeddings, Float32 little-endian
  *
  * One file per document (rather than one blob per index) is what makes
  * re-indexing incremental: a changed specification rewrites its own two files
@@ -15,13 +16,17 @@ import path from 'node:path';
 import { ragIndexDir, ragRoot } from '../cachePaths';
 import type { TextChunk } from '../extract';
 import type { IndexScope } from './scope';
+import { writeJsonAtomic } from './storeIo';
 
-// Bumped when the manifest shape changes; an older manifest is ignored, which
-// costs a rebuild of a disposable cache rather than mis-reading it.
-export const MANIFEST_VERSION = 2;
+// Bumped when the manifest shape changes; an older manifest is ignored.
+// v3: one index per file area (folder/extension scoping moved to search time),
+// so entries carry the folder and file type they are filtered on.
+export const MANIFEST_VERSION = 3;
 
 export interface ManifestEntry {
   fileName: string;
+  folderId: string | null;
+  fileType: string | null;
   revisionKey: string;
   format: string;
   chunkCount: number;
@@ -48,7 +53,17 @@ export interface FailedFile {
   /** Revision that failed, so a later upload of the same file is retried. */
   revisionKey: string;
   error: string;
+  /** Failed attempts on this revision (absent in older manifests: one). */
+  attempts?: number;
 }
+
+/**
+ * How often a file is tried before it waits for a new revision. Many failures
+ * are transient (Dalux download rate limits, dropped connections), so a file
+ * is retried on later syncs; a file that is really unreadable stops being
+ * retried, so the index can still report itself complete.
+ */
+export const MAX_FAILED_ATTEMPTS = 3;
 
 export interface IndexManifest {
   version: number;
@@ -58,6 +73,11 @@ export interface IndexManifest {
   updatedAt: string;
   /** Null when the index was built without an embeddings key (lexical search only). */
   embedding: { model: string; dimensions: number } | null;
+  /**
+   * Set while a refresh is in progress: the documents still to re-process.
+   * Each is removed when re-indexed; the field is dropped once empty.
+   */
+  refreshPending?: string[];
   files: Record<string, ManifestEntry>;
   skipped: SkipSummary[];
   failed: FailedFile[];
@@ -95,20 +115,11 @@ export function readManifest(indexId: string): IndexManifest | null {
   } catch {
     return null;
   }
-  if (manifest.version === MANIFEST_VERSION) return manifest;
-  // v1 listed every skipped file individually. The documents it indexed are
-  // still perfectly readable, so the manifest is migrated rather than
-  // discarded — throwing away an index somebody waited minutes to build would
-  // be a poor trade for a one-field schema change.
-  if (manifest.version === 1) {
-    const legacy = manifest.skipped as unknown as { fileName: string; reason: string }[];
-    return { ...manifest, version: MANIFEST_VERSION, skipped: summarizeSkips(legacy ?? []) };
-  }
-  return null;
+  return manifest.version === MANIFEST_VERSION ? manifest : null;
 }
 
 export function writeManifest(manifest: IndexManifest): void {
-  writeFileSync(manifestPath(manifest.indexId), JSON.stringify(manifest, null, 2), 'utf-8');
+  writeJsonAtomic(manifestPath(manifest.indexId), manifest);
 }
 
 /** Group skipped files by reason, keeping a few names per group as evidence. */

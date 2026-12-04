@@ -145,6 +145,20 @@ describe('embeddings ranking', () => {
       await expect(embedTexts(['anything'])).rejects.toThrow(/401/);
     });
 
+    it('replaces unpaired surrogates, which make Mistral reject the whole request as invalid JSON', async () => {
+      const halfEmoji = '😀'.slice(0, 1);
+      const cutAtLimit = `${'x'.repeat(7999)}😀`; // the 8000-char cut lands inside the pair
+
+      await embedTexts([`fire ${halfEmoji} door`, '\uDE00 lone low', 'intact 😀 emoji', cutAtLimit]);
+
+      const sent = stub.calls[0].inputs;
+      expect(sent[0]).toBe('fire � door');
+      expect(sent[1]).toBe('� lone low');
+      expect(sent[2]).toBe('intact 😀 emoji');
+      expect(sent[3].endsWith('x�')).toBe(true);
+      expect(sent.every((text) => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text))).toBe(true);
+    });
+
     it('makes no request at all for an empty input', async () => {
       expect(await embedTexts([])).toEqual([]);
       expect(stub.calls).toHaveLength(0);

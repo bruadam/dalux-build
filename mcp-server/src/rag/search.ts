@@ -1,5 +1,5 @@
 /**
- * Cross-document search over a temporary file-area index.
+ * Cross-document search over a file-area index.
  *
  * Brute-force cosine over every chunk vector — no ANN index. At the scale this
  * server indexes (a folder or file area: thousands, not millions, of chunks)
@@ -10,7 +10,7 @@
 import { semanticRankingWarning } from '../mistral';
 import { EMBEDDING_MODEL, bm25Scores, cosineSimilarity, embedTexts, embeddingsAvailable, type RankMode } from '../search/rank';
 import type { TextChunk } from '../extract';
-import { readDocument, readManifest, readVectors, type IndexManifest } from './store';
+import { readDocument, readManifest, readVectors, type IndexManifest, type ManifestEntry } from './store';
 
 export interface SearchMatch extends TextChunk {
   fileId: string;
@@ -25,6 +25,8 @@ export interface IndexSearchOptions {
   /** Case-insensitive substring filter on the file name. */
   fileNameContains?: string;
   fileIds?: string[];
+  /** Narrowing applied to the index's documents, e.g. a folder subtree or extension set. */
+  include?: (entry: ManifestEntry) => boolean;
 }
 
 export interface IndexSearchResult {
@@ -60,6 +62,7 @@ function collectCandidates(
     if (wanted && !wanted.has(fileId)) continue;
     const entry = manifest.files[fileId];
     if (needle && !entry.fileName.toLowerCase().includes(needle)) continue;
+    if (options.include && !options.include(entry)) continue;
 
     const document = readDocument(manifest.indexId, fileId);
     if (!document) continue;
@@ -103,7 +106,7 @@ export async function searchIndex(
   if (!manifest) {
     throw new Error(
       `No index "${indexId}" on this server. Build one with build_file_area_index first ` +
-        '(indexes live in the OS temp directory and do not survive a restart of the machine).',
+        '(once per file area: it is kept in the local store and later builds only sync what changed).',
     );
   }
 
@@ -124,7 +127,7 @@ export async function searchIndex(
   if (rankingWarning) warnings.push(rankingWarning);
   if (missingVectors) {
     warnings.push(
-      'Some documents have no embeddings (indexed before the key was set) — ranking lexically so scores stay comparable. Re-run build_file_area_index with refresh=true to embed them.',
+      'Some documents have no embeddings (indexed before the key was set) — ranking lexically so scores stay comparable. Run build_file_area_index until complete to embed them.',
     );
   }
 

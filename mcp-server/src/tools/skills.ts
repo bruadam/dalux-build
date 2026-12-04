@@ -50,7 +50,7 @@ edited models as new local files.
 | \`files\` | projects, file areas, folders, files, download, users, companies |
 | \`documents\` | search inside one document, render a PDF page |
 | \`tasks\` | task lists, \`conditions\`, OData limits, task search, attachments |
-| \`search\` | local indexes over many documents or tasks; reference-docs search |
+| \`search\` | persistent local indexes over documents, tasks, test/inspection plans and forms; reference-docs search |
 | \`consistency\` | contradictions between documents |
 | \`models_and_quality\` | IFC analysis, clash, volumes, diff, 3D viewer; forms, quality, scheduling |
 | \`ifc_editing\` | \`ifc_edit_*\` sessions and the AI marking |
@@ -189,24 +189,44 @@ const SEARCH: SkillDoc = {
   title: 'dalux-build MCP — local search indexes',
   content: `# Local search indexes
 
+Indexes live in a persistent local store (\`~/.dalux-mcp/store\`) and survive restarts. There is **one** index per
+file area, one task index per project and one record index per project. The first build embeds everything once;
+calling the build again later is a cheap **sync**: only items that are new or changed in Dalux are processed, and
+items deleted in Dalux are dropped. Before searching in a new session, run the build once to sync.
+
 ## Documents of a file area
 \`\`\`
 build_file_area_index(projectId, fileAreaId, folderId? | folderPath?, extensions?, includeDrawings?)
-search_file_area(indexId | scope, query, topK?, perFileLimit?)
+search_file_area(projectId + fileAreaId | indexId, query, folderId? | folderPath?, extensions?, includeDrawings?, topK?, perFileLimit?)
 list_file_area_indexes() / drop_file_area_index(indexId)
 \`\`\`
-- The scope (project, file area, folder, extensions) maps to a stable \`indexId\`; you can search by scope.
-- Each call indexes up to 250 files or ~120 s. While \`complete\` is false, call again with the **same** arguments.
-- Incremental: only changed file revisions are downloaded again. Unused indexes are deleted after a week.
+- Build without a folder to index the whole file area once. A folder/extension filter only limits what that call
+  processes; it fills the same index.
+- Each call processes up to 250 files or ~120 s. While \`complete\` is false, call again with the **same** arguments.
+- **Large first build (hundreds of files or more): pass \`background: true\` once.** The whole file area is then indexed
+  in a separate process on the user's computer, without blocking the chat or hitting tool timeouts. Later calls to the
+  build tool (same projectId/fileAreaId) return its progress (\`background.state\`, \`itemsInIndex\`, \`pending\`) instead
+  of building; poll sparingly (every few minutes), and search already works on what is indexed so far.
+  \`build_task_index\` and \`build_record_index\` take \`background: true\` too.
+- Folder, extensions and drawings are search-time filters: search the one index, narrowed.
 
 ## Tasks of a project
 \`\`\`
-build_task_index(projectId, typeId?, filter?)
-search_task_index(indexId | scope, query, topK?, perTaskLimit?)
+build_task_index(projectId)
+search_task_index(projectId | indexId, query, typeId?, filter?, conditions?, topK?, perTaskLimit?)
 list_task_indexes() / drop_task_index(indexId)
 \`\`\`
-One document per task: fields, change history and attachment text (pdf/docx/xlsx). Unchanged tasks are skipped
-on rebuild, so the first build is the slow one. Use \`search_tasks\` for a one-off question.
+One document per task: fields, change history and attachment text (pdf/docx/xlsx). Every task of the project is
+indexed; \`typeId\`/\`filter\`/\`conditions\` narrow the search. Use \`search_tasks\` for a one-off question.
+
+## Test plans, inspection plans, forms
+\`\`\`
+build_record_index(projectId, kinds?)
+search_record_index(projectId | indexId, query, kinds?, topK?, perRecordLimit?)
+\`\`\`
+\`kinds\`: testPlans, testPlanItems, testPlanRegistrations, inspectionPlans, inspectionPlanItems,
+inspectionPlanRegistrations, forms (default all). A kind the project cannot read is reported in \`warnings\` and
+skipped. Matches carry \`kind\` and \`recordId\`; read details with \`list_test_plans\`, \`get_form\` etc.
 
 ## Reference docs (toolset \`docs\`)
 \`search_docs(query, topK?, pathContains?)\` searches one shared corpus of laws, standards, guidelines and

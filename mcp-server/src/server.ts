@@ -14,6 +14,7 @@ import * as drawings from './tools/drawings';
 import * as fileAreaIndex from './tools/fileAreaIndex';
 import * as consistency from './tools/consistency';
 import * as taskIndex from './tools/taskIndex';
+import * as recordIndex from './tools/recordIndex';
 import * as docsIndex from './tools/docsIndex';
 import * as feedback from './tools/feedback';
 import * as ifc from './tools/ifc';
@@ -138,18 +139,18 @@ export const TOOLS = [
     handler: drawings.renderPdfPage,
   }),
 
-  // Cross-document search (see tools/fileAreaIndex.ts — a temporary local index)
+  // Cross-document search (see tools/fileAreaIndex.ts — one persistent local index per file area)
   tool({
     name: 'build_file_area_index',
     description:
-      'Build or refresh a local search index over the documents of a file area or folder. If complete=false, call again with the same arguments.',
+      'Build or sync the local index of a file area; later runs only process new or revised files. If complete=false, call again with the same arguments; for a large first build pass background=true and poll.',
     inputSchema: fileAreaIndex.buildFileAreaIndexInput,
-    handler: fileAreaIndex.buildFileAreaIndex,
+    handler: fileAreaIndex.buildFileAreaIndexTool,
   }),
   tool({
     name: 'search_file_area',
     description:
-      'Search all documents in a build_file_area_index index and return passages with file and location.',
+      'Search a file-area index and return passages with file and location.',
     inputSchema: fileAreaIndex.searchFileAreaInput,
     handler: fileAreaIndex.searchFileArea,
   }),
@@ -205,18 +206,18 @@ export const TOOLS = [
     handler: consistency.dropConsistencyReport,
   }),
 
-  // Cross-task search (see tools/taskIndex.ts — a temporary local index over tasks + change history + attachments)
+  // Cross-task search (see tools/taskIndex.ts — one persistent local index per project over tasks + change history + attachments)
   tool({
     name: 'build_task_index',
     description:
-      'Build or refresh a local search index over a project\'s tasks, their change history and attachment text.',
+      'Build or sync the local index of a project\'s tasks (fields, history, attachments); later runs only re-embed changed tasks.',
     inputSchema: taskIndex.buildTaskIndexInput,
-    handler: taskIndex.buildTaskIndex,
+    handler: taskIndex.buildTaskIndexTool,
   }),
   tool({
     name: 'search_task_index',
     description:
-      'Search all tasks in a build_task_index index and return passages with the task to cite.',
+      'Search a project\'s task index and return passages with the task to cite.',
     inputSchema: taskIndex.searchTaskIndexInput,
     handler: taskIndex.searchTaskIndex,
   }),
@@ -233,6 +234,22 @@ export const TOOLS = [
       'Delete a local task index. Dalux is not touched.',
     inputSchema: taskIndex.dropTaskIndexInput,
     handler: taskIndex.dropTaskIndex,
+  }),
+
+  // Quality and form records (see tools/recordIndex.ts — one persistent local index per project)
+  tool({
+    name: 'build_record_index',
+    description:
+      'Build or sync the local index of a project\'s test plans, inspection plans and forms; later runs only re-embed changed records.',
+    inputSchema: recordIndex.buildRecordIndexInput,
+    handler: recordIndex.buildRecordIndexTool,
+  }),
+  tool({
+    name: 'search_record_index',
+    description:
+      'Search the record index and return passages with the record to cite.',
+    inputSchema: recordIndex.searchRecordIndexInput,
+    handler: recordIndex.searchRecordIndex,
   }),
 
   // Reference-docs search — one corpus of laws/guidelines/standards/procedures,

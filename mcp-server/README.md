@@ -35,7 +35,8 @@ Reads the same environment variables as the rest of the Dalux Build clients:
 | `MISTRAL_API_KEY` | no | Mistral key for semantic (embedding-based) ranking in document and task search and for model-based fact extraction and judging in `check_document_consistency`. Used only together with `DALUX_MCP_ALLOW_EXTERNAL_MODEL_IO=true`; otherwise ranking is BM25 |
 | `DALUX_MCP_ALLOW_EXTERNAL_MODEL_IO` | no | Set to `true` to allow sending document and task text to Mistral: embeddings for `search_file_content`, `search_tasks`, the file-area, task and docs indexes, and `check_document_consistency`. Off by default: search ranks with BM25 and the consistency check runs deterministic patterns only; when `MISTRAL_API_KEY` is set without it, results carry a warning naming this variable |
 | `DALUX_MCP_ANALYSIS_MODEL` | no | Mistral chat model used by `check_document_consistency` (default `mistral-large-latest`, the same default as the Python client) |
-| `DALUX_MCP_CACHE_DIR` | no | Where downloads and the ephemeral file-area/task indexes are cached (default `$TMPDIR/dalux-mcp`). Set it when the temp directory is small or wiped between restarts. Also used by the docs index if `DALUX_MCP_DOCS_DIR` is unset |
+| `DALUX_MCP_CACHE_DIR` | no | Where downloads, consistency reports and other disposable files are cached (default `$TMPDIR/dalux-mcp`). Set it when the temp directory is small or wiped between restarts. Also used by the docs index if `DALUX_MCP_DOCS_DIR` is unset, and by the local vector store (as `<dir>/store`) if `DALUX_MCP_STORE_DIR` is unset |
+| `DALUX_MCP_STORE_DIR` | no | Where the persistent local vector store keeps the file-area, task and record indexes (default `~/.dalux-mcp/store`) — see [Local vector store](#local-vector-store) |
 | `DALUX_MCP_DOCS_DIR` | no | Where the (persistent) docs-repo index is stored (default `~/.dalux-mcp/docs-index`) — separate from `DALUX_MCP_CACHE_DIR` because, unlike the other two indexes, this one is meant to survive restarts |
 | `DOCS_GITHUB_TOKEN` (or `GITHUB_TOKEN`) | only for a private docs repo | Token `npm run docs:build` sends to the GitHub API — required to read a private repo, optional (but raises the rate limit) for a public one. Needs read access to the repo's contents; no other scope |
 | `DOCS_GITHUB_USE_GH_CLI` | no | Set to `1` to have `npm run docs:build` fetch the docs repo via the local `gh` CLI's own login instead of a token — a dev-machine-only alternative to `DOCS_GITHUB_TOKEN`; ignored once a token is set |
@@ -146,6 +147,8 @@ This is fully additive: deployments that never set `PUBLIC_URL` behave exactly a
 
 **Cross-task search**: `build_task_index`, `search_task_index`, `list_task_indexes`, `drop_task_index`
 
+**Test plan / inspection plan / form search**: `build_record_index`, `search_record_index`
+
 **Docs-repo search** (laws, guidelines, standards, procedures — see below): `search_docs`, `list_docs_indexes` (index built server-side via `npm run docs:build`, not a tool)
 
 **Projects**: `list_projects`, `get_project`, `find_project_by_name`, `search_projects_by_name`
@@ -180,7 +183,7 @@ Tools are grouped into toolsets (`src/toolsets.ts`), so a host lists only what a
 | `files` | file areas, folders, files, `download_file`, `search_file_content`, `render_pdf_page` | yes |
 | `tasks` | task list/search/detail, changes, attachments, `view_tasks_timeline` | yes |
 | `forms`, `quality`, `scheduling` | forms; test and inspection plans; work packages, version sets | yes |
-| `search` | file-area and task indexes | yes |
+| `search` | file-area, task and record indexes (persistent local store) | yes |
 | `consistency` | `check_document_consistency` and its report tools | no |
 | `docs` | `search_docs`, `list_docs_indexes` | no |
 | `ifc` | `ifc_*` tools and `view_model_3d` | no |
@@ -200,7 +203,7 @@ The server bundles its own usage documentation and serves it over MCP, so any co
 | `files` | projects, file areas, folders, files, `download_file` caps, users and companies |
 | `documents` | `search_file_content`, `render_pdf_page` |
 | `tasks` | `list_project_tasks` paging and `conditions` (Dalux OData accepts only `typeId eq`; the server translates the rest), `search_tasks`, history, attachments |
-| `search` | file-area, task and reference-docs indexes |
+| `search` | file-area, task, record and reference-docs indexes |
 | `consistency` | `check_document_consistency` workflow, findings, verdicts |
 | `models_and_quality` | IFC analysis, clash, volumes, `ifc_diff`, the 3D viewer, forms, quality, scheduling |
 | `ifc_editing` | the `ifc_edit_*` session, AI marking, operations, saving |
@@ -235,26 +238,48 @@ Anything else (`.dwg`, `.rvt`, `.ifc`, images, legacy `.doc`/`.xls`) reports whi
 
 `search_file_content` only sees a PDF's text layer — title blocks, room names, revision tables. It can't see the drawing itself: wall linework, dimension lines, hatching, symbols, anything that's geometry rather than text. `render_pdf_page(projectId, fileAreaId, fileId, page?, scale?)` downloads the file, rasterizes one page (default page 1, default scale 2 ≈ 144 dpi) with [pdfjs-dist](https://mozilla.github.io/pdf.js/) and [`@napi-rs/canvas`](https://github.com/Brooooooklyn/canvas), and returns it as an inline image the model can actually look at — reading it is then whatever a multimodal model is good at (symbols, callouts, rough spatial checks), not something this server computes. `scale` is clamped to `[0.5, 4]` and reduced further so the longest edge never exceeds 2048px, so an A0 sheet at scale 4 doesn't turn into a multi-hundred-megapixel image. It only rasterizes PDFs; pointed at anything else, it reports that and where the file was downloaded, same as `search_file_content`.
 
-### Cross-document search (temporary file-area index)
+### Local vector store
 
-`search_file_content` answers "what does *this document* say about X". For "which documents say anything about X", build an index first:
+The file-area, task and record indexes below share one persistent local store, `~/.dalux-mcp/store` by default (`DALUX_MCP_STORE_DIR` to move it; `<DALUX_MCP_CACHE_DIR>/store` when only that is set). There is **one index per file area**, **one task index per project** and **one record index per project**. Each index is built in full once: every document, task or record is extracted and embedded a single time. After that, calling the build tool again is a **sync**: the server lists what Dalux has now and processes only items that are new or changed since they were indexed (by file revision or content hash), and drops items Dalux no longer returns. Unchanged items are never downloaded or embedded again.
+
+- **Filters narrow searches, not indexes.** A folder, extension, drawing, task-type, OData filter, task condition or record kind narrows what a search reads (and, for a file area, what one build call processes), but it never creates a second index. A document reached through a folder build is reused by a whole-area build and the other way round.
+- **Kept until dropped.** Nothing in the store expires; `drop_file_area_index` / `drop_task_index` delete one index. Downloaded originals are not kept: a file-area build downloads into the disposable cache (`DALUX_MCP_CACHE_DIR`) and deletes each original once its text is extracted.
+- **Shared between processes.** Claude Code and Claude Desktop each start their own stdio server against the same store. Manifests are replaced atomically, and a build holds a lock file on its index; a second build of the same index fails fast with "Another process is already updating…" instead of interleaving writes. A lock left by a process that died is taken over.
+- **Embeddings** are Mistral vectors when `MISTRAL_API_KEY` and `DALUX_MCP_ALLOW_EXTERNAL_MODEL_IO=true` are both set, stored as raw `Float32` next to each item's chunks; otherwise the store holds text only and search ranks with BM25. Turning embeddings on later re-embeds the existing index on the next syncs (spread over several calls for a large file area) without re-downloading anything that has not changed.
+
+### Cross-document search (file-area index)
+
+`search_file_content` answers "what does *this document* say about X". For "which documents say anything about X", build the file area's index once, then search it:
 
 ```
-build_file_area_index(projectId, fileAreaId, folderPath?)  ->  { indexId, filesInScope, totalChunks, complete, skipped, ... }
-search_file_area(indexId | scope, query, topK?)            ->  [{ fileName, location, text, score }, ...]
-list_file_area_indexes()                                   ->  what is currently cached, with size and freshness
-drop_file_area_index(indexId)                              ->  delete one (nothing in Dalux is touched)
+build_file_area_index(projectId, fileAreaId, folderId? | folderPath?, extensions?)
+    ->  { indexId, filesInScope, filesInIndex, filesIndexedThisPass, filesReused, totalChunks, complete, skipped, ... }
+search_file_area(projectId + fileAreaId | indexId, query, folderId? | folderPath?, extensions?, includeDrawings?, topK?)
+    ->  [{ fileName, location, text, score }, ...]
+list_file_area_indexes()       ->  what is in the store, with size and freshness
+drop_file_area_index(indexId)  ->  delete one (nothing in Dalux is touched)
 ```
 
-The index is a disposable directory under the cache root: per-document chunks plus, when Mistral is enabled (`MISTRAL_API_KEY` and `DALUX_MCP_ALLOW_EXTERNAL_MODEL_IO=true`), their embeddings as raw `Float32`. Indexes untouched for a week are deleted on the next build. Retrieval is deliberately all that these tools do — they return cited passages, and the calling agent does the reasoning, which is what makes this usable from any MCP host without a second model API key.
+Retrieval is deliberately all that these tools do — they return cited passages, and the calling agent does the reasoning, which is what makes this usable from any MCP host without a second model API key.
 
 Details worth knowing before pointing it at a large file area:
 
-- **Scope** is (project, file area, optional folder subtree, extension filter). It hashes to a stable `indexId`, so re-running `build_file_area_index` with the same arguments reuses what is already on disk instead of re-downloading — you can address an index by scope in `search_file_area` and never handle the id yourself.
-- **Incremental**: a file is re-downloaded only when its `contentHash`/revision changed; files that left the file area have their chunks dropped; files that fail to extract are recorded once and not retried until their revision changes.
+- **One index per file area**: `indexId` depends only on (project, file area). Folder, extension and drawing arguments to `build_file_area_index` limit which files that call processes; the same arguments to `search_file_area` limit which documents it reads. A folder-narrowed build never drops documents outside the folder.
+- **Incremental**: a file is re-downloaded only when its `contentHash`/revision changed; files that left the file area have their chunks dropped; a file moved or renamed keeps its chunks and only its folder/name are updated; files that fail to extract are recorded once and not retried until their revision changes. `refresh: true` re-processes everything, carried over as many calls as it takes.
 - **Budgeted**: each call indexes at most `maxFiles` (250) files and stops after `timeBudgetSeconds` (120), so a large file area never blows the host's tool timeout. If the result says `complete: false`, call it again with the same arguments to continue where it left off.
+- **Background first build**: a file area with thousands of documents takes hours to embed the first time. Doing that in repeated tool calls keeps a chat busy, and each pass blocks the server's other tools while it runs. Instead, call `build_file_area_index(projectId, fileAreaId, background: true)` once. This starts a separate process on your computer (`dalux-mcp index files …`) that indexes the whole file area to completion. Later calls to the build tool return that process's progress instead of building: `background.state` (`running` / `done` / `failed` / `interrupted`), `itemsInIndex`, `pending`, the last pass report and the log file. Search works throughout on whatever is already indexed. If the process is stopped, for example by a reboot, the next call reports `interrupted`. Calling with `background: true` again resumes from where it stopped. `build_task_index` and `build_record_index` accept `background: true` as well. Background builds are only available on a local stdio server, because the worker process reuses that server's Dalux credentials.
+- **From a terminal**: the same worker can be run by hand. It needs `DALUX_API_KEY` and `DALUX_BASE_URL` in the environment, plus the Mistral variables for embeddings:
+
+  ```bash
+  dalux-mcp index files   --project <projectId> --file-area <fileAreaId> [--max-file-size-mb 100] [--refresh]
+  dalux-mcp index tasks   --project <projectId>
+  dalux-mcp index records --project <projectId>
+  # from a checkout: node mcp-server/dist/cli.js index files --project … --file-area …
+  ```
+
+  It writes the same status file, so a chat that asks the build tool for this index sees the progress.
 - **Ranking**: cosine similarity over embeddings when Mistral is enabled, BM25 otherwise. BM25 scores are absolute (`raw / (raw + 3)`), not normalised to the best hit, so the top result of a query nothing matches looks weak instead of scoring a misleading 1.0.
-- **Cost**: with a key, indexing embeds every chunk once (`text-embedding-3-small`); a 250-document folder is a few million tokens of embeddings. Without one, indexing makes no API calls at all.
+- **Cost**: with a key, indexing embeds every chunk once (`mistral-embed`); a 250-document folder is a few million tokens of embeddings. Without one, indexing makes no API calls at all.
 
 This is the TypeScript counterpart of the corpus-wide RAG agent in the Python package (`python/dalux_build/ai/`), which uses Chroma and LangChain and hosts its own LLM loop. Chunk size and overlap match (1000/150) so passages read the same through either path.
 
@@ -283,16 +308,30 @@ list_consistency_reports() / drop_consistency_report(reportId)
 
 `search_tasks(projectId, query, typeId?, filter?, includeChanges?, topK?)` is the ad-hoc, no-setup option: it fetches the project's tasks (optionally narrowed with `typeId`/`filter` first), renders each one's subject, type, status, custom fields and (if `includeChanges: true`) change-history text, ranks them against `query` (embeddings if Mistral is enabled, BM25 otherwise — see `src/mistral.ts`), and returns the best-matching tasks (default `topK` 10) as `{ taskId, number, subject, type, status, score, snippet }`. Call `get_task` for the full task. Good for a one-off question; it re-fetches and re-renders every task on every call.
 
-For repeated searches over the same project, build an index instead — the task-side counterpart of `build_file_area_index`/`search_file_area`, combining each task with its change history into one searchable document per task:
+For repeated searches over the same project, use the project's task index instead — the task-side counterpart of `build_file_area_index`/`search_file_area`, combining each task with its change history and attachment text into one searchable document per task (see [Local vector store](#local-vector-store)):
 
 ```
-build_task_index(projectId, typeId?, filter?)      ->  { indexId, taskCount, tasksIndexed, tasksReused, totalChunks, ... }
-search_task_index(indexId | scope, query, topK?)    ->  [{ taskId, subject, location, text, score }, ...]
-list_task_indexes()                                 ->  what is currently cached, with size and freshness
-drop_task_index(indexId)                             ->  delete one (nothing in Dalux is touched)
+build_task_index(projectId)   ->  { indexId, taskCount, tasksIndexed, tasksReused, tasksRemoved, totalChunks, ... }
+search_task_index(projectId | indexId, query, typeId?, filter?, conditions?, topK?)
+                              ->  [{ taskId, subject, location, text, score }, ...]
+list_task_indexes()           ->  what is in the store, with size and freshness
+drop_task_index(indexId)      ->  delete one (nothing in Dalux is touched)
 ```
 
-Unlike the file-area index there is nothing to download, so a build always completes in one call (no `complete`/budget fields to poll). It's still incremental: each task's own fields plus its change history are hashed into a `revisionKey`, so re-running the build after a handful of edits only re-renders and re-embeds the tasks that actually changed — everything else is reused from disk. A `location` in a match like `entries 3-5` refers to the task's own rendered lines (its fields, then one line per change with a description), not a page.
+The build always indexes every task of the project. `typeId`, `filter` and `conditions` on `search_task_index` work as in `list_project_tasks`: the server asks Dalux which tasks match (metadata only) and searches just those. Unlike the file-area index there is nothing to download except attachments, so a build always completes in one call (no `complete`/budget fields to poll). It's still incremental: each task's own fields plus its change history are hashed into a `revisionKey`, so re-running the build after a handful of edits only re-renders and re-embeds the tasks that actually changed — everything else is reused from disk. A `location` in a match like `entries 3-5` refers to the task's own rendered lines (its fields, then one line per change with a description), not a page.
+
+### Test plan, inspection plan and form search (record index)
+
+The same pattern covers the quality and form records, one index per project:
+
+```
+build_record_index(projectId, kinds?, refresh?)
+    ->  { indexId, kinds: { <kind>: { records, indexed, reused, removed } }, recordsIndexed, totalRecords, warnings, ... }
+search_record_index(projectId | indexId, query, kinds?, topK?, perRecordLimit?)
+    ->  [{ kind, recordId, title, location, text, score }, ...]
+```
+
+`kinds` are `testPlans`, `testPlanItems`, `testPlanRegistrations`, `inspectionPlans`, `inspectionPlanItems`, `inspectionPlanRegistrations` and `forms` (default all). Records are rendered generically, one `path: value` line per field (API `links` dropped), because their shape varies by endpoint; a record is keyed by its id fields (`testPlanItemId`, `formId`, …) and re-embedded only when its JSON changes. A kind the project cannot read (a module not in use, a 403) is reported in `warnings` and its existing records are kept rather than treated as deleted.
 
 ### Docs-repo search (laws, guidelines, standards, procedures)
 
@@ -317,7 +356,7 @@ Run this whenever the docs repo changes, or as a deploy/rebuild step before rest
 
 Details worth knowing:
 
-- **Persistent**: unlike the file-area and task indexes (OS temp directory, gone on reboot), the docs index lives under `~/.dalux-mcp/docs-index` by default — survives a server restart, so `search_docs` doesn't have to wait on a fresh `docs:build` every session. Override the location with `DALUX_MCP_DOCS_DIR` (or `DALUX_MCP_CACHE_DIR`, shared with the other indexes).
+- **Persistent**: like the file-area, task and record indexes (see [Local vector store](#local-vector-store)), the docs index lives under `~/.dalux-mcp/docs-index` by default — survives a server restart, so `search_docs` doesn't have to wait on a fresh `docs:build` every session. Override the location with `DALUX_MCP_DOCS_DIR` (or `DALUX_MCP_CACHE_DIR`, shared with the other indexes).
 - **Auth**: a private repo needs `DOCS_GITHUB_TOKEN` (or `GITHUB_TOKEN`) with read access to the repo's contents — required for private, optional (but raises the rate limit) for public. As a local-only alternative, set `DOCS_GITHUB_USE_GH_CLI=1` to shell out to the `gh` CLI instead, reusing whatever account it's already logged into (`gh auth login`) — no token ever touches this server's environment. Only works on a host with `gh` installed and authenticated (a dev machine, not a container); ignored once a token is set.
 - **Incremental**: each entry's git blob SHA doubles as its revision key, so a document is only re-fetched when its content actually changed — no separate hashing needed, unlike the task index. Documents that left the repo have their chunks dropped; documents that fail to extract are recorded once and not retried until their SHA changes.
 - **Formats**: anything `search_file_content`/`build_file_area_index` reads — `.md`, `.html`, `.pdf`, `.docx`, `.xlsx` and their variants (see the format table above). A repo can mix all of them freely; other extensions (images, `.DS_Store`, etc.) are skipped, not errored.

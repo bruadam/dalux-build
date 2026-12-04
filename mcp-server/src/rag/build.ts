@@ -32,6 +32,7 @@ import {
 } from './scope';
 import {
   MANIFEST_VERSION,
+  MAX_FAILED_ATTEMPTS,
   deleteDocument,
   readManifest,
   summarizeSkips,
@@ -207,15 +208,16 @@ async function syncIndex(
     entry.fileName = file.fileName;
   }
 
-  // A file that failed to extract (corrupt, password-protected, an .xlsx that
-  // is really a renamed .xls) is not retried until its revision changes —
-  // otherwise every later pass would rediscover it and the index would never
-  // report itself complete.
+  // A failed file is retried on later passes (download rate limits and dropped
+  // connections are common and transient), but only MAX_FAILED_ATTEMPTS times
+  // per revision: a file that is really unreadable (corrupt, password-protected,
+  // an .xlsx that is a renamed .xls) then waits for a new revision, so the index
+  // can still report itself complete.
   const needsWork = (file: IndexableFile, failures: Map<string, FailedFile>): boolean => {
     const entry = manifest.files[file.fileId];
     if (entry && entry.revisionKey === file.revisionKey) return stale.has(file.fileId);
     const failure = failures.get(file.fileId);
-    return !failure || failure.revisionKey !== file.revisionKey;
+    return !failure || failure.revisionKey !== file.revisionKey || (failure.attempts ?? 1) < MAX_FAILED_ATTEMPTS;
   };
   const failedBefore = new Map(manifest.failed.map((entry) => [entry.fileId, entry]));
   const dirty = files.filter((file) => needsWork(file, failedBefore));
@@ -294,11 +296,13 @@ async function syncIndex(
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      const previous = failedBefore.get(file.fileId);
       failed.push({
         fileId: file.fileId,
         fileName: file.fileName,
         revisionKey: file.revisionKey,
         error: message,
+        attempts: previous?.revisionKey === file.revisionKey ? (previous.attempts ?? 1) + 1 : 1,
       });
     } finally {
       // The originals are re-downloadable and only needed for extraction;
@@ -328,7 +332,10 @@ async function syncIndex(
   // this pass's, so the manifest always describes the whole index.
   const retried = new Set(failed.map((entry) => entry.fileId));
   manifest.failed = [
-    ...manifest.failed.filter((entry) => liveIds.has(entry.fileId) && !retried.has(entry.fileId)),
+    // A file indexed on a retry is no longer failed.
+    ...manifest.failed.filter(
+      (entry) => liveIds.has(entry.fileId) && !retried.has(entry.fileId) && !writtenThisPass.has(entry.fileId),
+    ),
     ...failed,
   ];
 

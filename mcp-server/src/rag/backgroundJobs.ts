@@ -22,7 +22,7 @@ import { ragIndexDir, recordIndexDir, taskIndexDir } from '../cachePaths';
 import { buildIndex } from './build';
 import { RECORD_KIND_NAMES, buildRecordIndex, readRecordManifest, recordIndexIdFor } from './records';
 import { fileAreaIndexIdFor, wholeAreaScope } from './scope';
-import { readManifest as readFileManifest } from './store';
+import { MAX_FAILED_ATTEMPTS, readManifest as readFileManifest } from './store';
 import { processIsAlive, writeJsonAtomic } from './storeIo';
 import { buildTaskIndex, taskIndexIdFor } from './taskBuild';
 import { readManifest as readTaskManifest } from './taskStore';
@@ -235,6 +235,7 @@ export async function runIndexJob(
   try {
     if (job.kind === 'files') {
       const scope = wholeAreaScope(job.projectId, requireFileArea(job));
+      let stalledPasses = 0;
       for (;;) {
         const report = await buildIndex(client, scope, {
           maxFiles: BACKGROUND_PASS_FILES,
@@ -252,8 +253,11 @@ export async function runIndexJob(
             `${report.filesPending} pending, ${report.failed.length} failed (${report.elapsedSeconds}s)`,
         );
         if (report.complete) break;
-        if (report.filesIndexedThisPass === 0) {
-          throw new Error(`A pass indexed nothing with ${report.filesPending} file(s) still pending; stopping.`);
+        // A pass of only failing retries indexes nothing but still moves each
+        // file toward its attempt cap; give up only once that stops helping.
+        stalledPasses = report.filesIndexedThisPass === 0 ? stalledPasses + 1 : 0;
+        if (stalledPasses > MAX_FAILED_ATTEMPTS) {
+          throw new Error(`${stalledPasses} passes indexed nothing with ${report.filesPending} file(s) still pending; stopping.`);
         }
       }
     } else if (job.kind === 'tasks') {

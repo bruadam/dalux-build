@@ -62,11 +62,22 @@ export async function embedTexts(texts: readonly string[]): Promise<number[][]> 
   return vectors;
 }
 
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+/**
+ * Mistral rejects a whole request ("Invalid JSON payload") if any input holds
+ * an unpaired UTF-16 surrogate — half an emoji, from Dalux text or from a cut
+ * at a fixed length. One such task used to fail the entire task-index build.
+ */
+export function wellFormedForEmbedding(text: string): string {
+  return text.replace(LONE_SURROGATE, '�');
+}
+
 function* embeddingBatches(texts: readonly string[]): Generator<string[]> {
   let batch: string[] = [];
   let chars = 0;
   for (const text of texts) {
-    const input = text.slice(0, MAX_EMBED_CHARS);
+    const input = wellFormedForEmbedding(text.slice(0, MAX_EMBED_CHARS));
     if (batch.length && (batch.length === EMBED_BATCH || chars + input.length > EMBED_BATCH_CHARS)) {
       yield batch;
       batch = [];

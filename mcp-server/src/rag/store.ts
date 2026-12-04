@@ -53,7 +53,17 @@ export interface FailedFile {
   /** Revision that failed, so a later upload of the same file is retried. */
   revisionKey: string;
   error: string;
+  /** Failed attempts on this revision (absent in older manifests: one). */
+  attempts?: number;
 }
+
+/**
+ * How often a file is tried before it waits for a new revision. Many failures
+ * are transient (Dalux download rate limits, dropped connections), so a file
+ * is retried on later syncs; a file that is really unreadable stops being
+ * retried, so the index can still report itself complete.
+ */
+export const MAX_FAILED_ATTEMPTS = 3;
 
 export interface IndexManifest {
   version: number;

@@ -178,26 +178,38 @@ describe('file-area index', () => {
     expect(result.filesSearched).toBe(1);
   });
 
-  it('records an unreadable file once instead of retrying it forever', async () => {
+  it('retries an unreadable file a few times, then stops retrying it', async () => {
     const broken = path.join(fixtures, 'broken.docx');
     copyFileSync(path.join(fixtures, 'budget.xlsx'), broken);
     // A .docx that is really a spreadsheet: unzips fine, has no word/document.xml.
-    const { client } = fakeClient([{ fileId: 'f9', fileName: 'broken.docx', source: broken }]);
+    const { client, downloadFileFromLink } = fakeClient([{ fileId: 'f9', fileName: 'broken.docx', source: broken }]);
+    const build = () => fileAreaIndex.buildFileAreaIndex(client, { ...scopeArgs, fileAreaId: 'fa-broken' });
 
-    const first = await fileAreaIndex.buildFileAreaIndex(client, {
-      ...scopeArgs,
-      fileAreaId: 'fa-broken',
-    });
+    const first = await build();
     expect(first.failed).toHaveLength(1);
     expect(first.failed[0].error).toMatch(/word\/document\.xml/);
-    expect(first.complete).toBe(true);
+    expect(first.complete).toBe(false);
 
-    const second = await fileAreaIndex.buildFileAreaIndex(client, {
-      ...scopeArgs,
-      fileAreaId: 'fa-broken',
-    });
-    expect(second.filesIndexedThisPass).toBe(0);
-    expect(second.failed).toHaveLength(1);
+    await build();
+    const third = await build();
+    expect(third.failed).toEqual([expect.objectContaining({ fileId: 'f9', attempts: 3 })]);
+    expect(third.complete).toBe(true);
+
+    const fourth = await build();
+    expect(fourth.filesIndexedThisPass).toBe(0);
+    expect(downloadFileFromLink).toHaveBeenCalledTimes(3);
+  });
+
+  it('indexes a file on the next sync after a transient download failure', async () => {
+    const { client, downloadFileFromLink } = fakeClient([{ fileId: 'f10', fileName: 'contract.docx', source: contract }]);
+    downloadFileFromLink.mockRejectedValueOnce(new Error('Failed to download file. Status code: 429'));
+    const build = () => fileAreaIndex.buildFileAreaIndex(client, { ...scopeArgs, fileAreaId: 'fa-flaky' });
+
+    const first = await build();
+    const second = await build();
+
+    expect(first).toMatchObject({ complete: false, filesPending: 1 });
+    expect(second).toMatchObject({ complete: true, filesIndexedThisPass: 1, failed: [] });
   });
 
   it('limits how many passages one document can contribute', async () => {

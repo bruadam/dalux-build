@@ -90,6 +90,12 @@ export const TOOLSETS = {
     'ifc_viewer_geometry',
     'ifc_viewer_element',
     'ifc_viewer_selection',
+    'ifc_viewer_filter',
+    'ifc_viewer_properties',
+    'view_coordination',
+    'view_clashes',
+    'ifc_viewer_clash_topics',
+    'ifc_viewer_clash_bcf',
   ],
   legacy: ['search_pdf_content'],
 } as const satisfies Record<string, readonly string[]>;

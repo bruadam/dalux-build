@@ -1,14 +1,16 @@
 /**
  * Server half of the 3D viewer MCP App (see ../ui/ifcViewer.ts): geometry
- * chunks, element details, and named selections, all keyed by the resident
- * model from ./session.ts.
+ * chunks (keyed by the downloaded .ifc file), element details, and named
+ * selections (keyed by the resident model from ./session.ts).
  */
 import { randomBytes } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { gzipSync } from 'node:zlib';
 import type { LoadedModel } from '@ifc-lite/mcp';
 import type { ToolContext } from '@ifc-lite/mcp';
-import { packEncodedChunks } from './meshPack';
+import { renderToWorldYup, type V3 } from './frames';
+import { MESH_PACK_FORMAT, meshesBounds, packEncodedChunks, spatialOrder } from './meshPack';
 import { callIfcTool, loadIfcGeometry } from './runtime';
 import { splitPath } from './catalogue';
 
@@ -30,39 +32,125 @@ export interface ViewerGeometry {
   chunks: string[];
   meshCount: number;
   triangleCount: number;
+  /** Render frame -> world translation (Y-up) of the packed positions; see ./frames.ts. */
+  offset: V3;
+  /** Box of the whole model in the render frame of the packed positions, so the viewer can frame it before every chunk has arrived. */
+  bounds: { min: V3; max: V3 };
 }
 
-const geometryCache = new WeakMap<LoadedModel, Promise<ViewerGeometry>>();
+/**
+ * Bumped with the chunk layout (meshPack's MESH_PACK_FORMAT) or anything else
+ * that changes what is cached, so old cache files are ignored.
+ */
+const DISK_CACHE_VERSION = `viewer-geometry-v${MESH_PACK_FORMAT}`;
+/** Packed geometry kept in memory (characters of base64); older models are dropped and re-read from disk. */
+const MEMORY_BUDGET_CHARS = 400_000_000;
 
-async function buildViewerGeometry(model: LoadedModel): Promise<ViewerGeometry> {
-  if (!model.filePath) throw new Error(`Model ${model.id} has no file path to mesh.`);
+interface CacheEntry {
+  geometry: Promise<ViewerGeometry>;
+  chars: number;
+  lastUsed: number;
+}
+
+/** Keyed by the .ifc file (path, size, mtime), not by a parsed model, so it survives model eviction. */
+const geometryCache = new Map<string, CacheEntry>();
+/** Meshing is CPU- and memory-heavy (a large model takes minutes and gigabytes), so models mesh one at a time. */
+let meshQueue: Promise<unknown> = Promise.resolve();
+
+async function meshAndPack(filePath: string): Promise<ViewerGeometry> {
   const geometry = await loadIfcGeometry();
   // Flat path only: instanced geometry would never appear in `meshes`.
   const gp = new geometry.GeometryProcessor({ enableInstancing: false });
   try {
     await gp.init();
-    const result = await gp.process(new Uint8Array(await readFile(model.filePath)));
-    const packed = packEncodedChunks(result.meshes, MAX_CHUNK_CHARS, (chunk) => gzipSync(chunk).toString('base64'));
+    const result = await gp.process(new Uint8Array(await readFile(filePath)));
+    const meshes = spatialOrder(result.meshes);
+    const packed = packEncodedChunks(meshes, MAX_CHUNK_CHARS, (chunk) => gzipSync(chunk, { level: 9 }).toString('base64'));
     return {
       types: packed.types,
       chunks: packed.chunks,
       meshCount: result.meshes.length,
       triangleCount: result.totalTriangles,
+      offset: renderToWorldYup(result.coordinateInfo),
+      bounds: meshesBounds(meshes),
     };
   } finally {
     gp.dispose();
   }
 }
 
-/** Meshes and packs `model` once per resident model instance. */
-export function viewerGeometry(model: LoadedModel): Promise<ViewerGeometry> {
-  let cached = geometryCache.get(model);
-  if (!cached) {
-    cached = buildViewerGeometry(model);
-    cached.catch(() => geometryCache.delete(model));
-    geometryCache.set(model, cached);
+/** The disk cache file for `filePath`: next to the .ifc, named after its size and mtime so a changed file misses. */
+async function diskCachePath(filePath: string): Promise<string> {
+  const info = await stat(filePath);
+  return path.join(path.dirname(filePath), `.${path.basename(filePath)}.${DISK_CACHE_VERSION}.${info.size}-${Math.round(info.mtimeMs)}.json`);
+}
+
+async function buildViewerGeometry(filePath: string): Promise<ViewerGeometry> {
+  const cachePath = await diskCachePath(filePath);
+  try {
+    return JSON.parse(await readFile(cachePath, 'utf8')) as ViewerGeometry;
+  } catch {
+    // Not cached yet (or unreadable): mesh it.
   }
-  return cached;
+  const run = meshQueue.then(() => meshAndPack(filePath));
+  meshQueue = run.catch(() => undefined);
+  const built = await run;
+  // Best effort: a failed write only costs a re-mesh next time.
+  await writeFile(cachePath, JSON.stringify(built)).catch(() => undefined);
+  return built;
+}
+
+function evictGeometry(): void {
+  let total = 0;
+  for (const entry of geometryCache.values()) total += entry.chars;
+  const byAge = [...geometryCache.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+  for (const [key, entry] of byAge) {
+    if (total <= MEMORY_BUDGET_CHARS || byAge.length < 2) break;
+    if (entry.chars === 0) continue; // still building
+    geometryCache.delete(key);
+    total -= entry.chars;
+  }
+}
+
+/**
+ * Meshes and packs the .ifc at `filePath` once — kept in memory (within a
+ * budget) and on disk next to the file, so reopening a model, even after a
+ * restart, skips meshing. Callers must have checked access first.
+ */
+export function viewerGeometry(filePath: string): Promise<ViewerGeometry> {
+  const hit = geometryCache.get(filePath);
+  if (hit) {
+    hit.lastUsed = Date.now();
+    return hit.geometry;
+  }
+  const entry: CacheEntry = { geometry: buildViewerGeometry(filePath), chars: 0, lastUsed: Date.now() };
+  geometryCache.set(filePath, entry);
+  entry.geometry.then(
+    (g) => {
+      entry.chars = g.chunks.reduce((n, c) => n + c.length, 0);
+      evictGeometry();
+    },
+    () => {
+      if (geometryCache.get(filePath) === entry) geometryCache.delete(filePath);
+    },
+  );
+  return entry.geometry;
+}
+
+/** Starts preparing a model's viewer geometry and does not wait; errors surface on the app's next geometry call. */
+export function warmViewerGeometry(filePath: Promise<string>): void {
+  filePath.then((p) => viewerGeometry(p)).catch(() => undefined);
+}
+
+/** `promise`'s value if it settles within `ms`, otherwise undefined (it keeps running). */
+export async function within<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), ms); });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // ---------- element details ----------
@@ -226,6 +314,12 @@ export interface Selection {
   fileId: string;
   label: string;
   expressIds: number[];
+  /**
+   * What the selection was resolved from, when known. The id dies with this
+   * process (a restarted host still shows the old tool result), so the viewer
+   * is also handed the spec and can resolve it again.
+   */
+  spec?: SelectionSpec;
 }
 
 const SELECTION_TTL_MS = 60 * 60_000;
@@ -249,5 +343,5 @@ export function saveSelection(selection: Selection): string {
 export function getSelection(id: string, fileId: string): Selection | undefined {
   const s = selections.get(id);
   if (!s || s.expiresAt < Date.now() || s.fileId !== fileId) return undefined;
-  return { fileId: s.fileId, label: s.label, expressIds: s.expressIds };
+  return { fileId: s.fileId, label: s.label, expressIds: s.expressIds, ...(s.spec ? { spec: s.spec } : {}) };
 }

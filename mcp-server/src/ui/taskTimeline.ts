@@ -72,11 +72,17 @@ function normalizeTask(taskId: string, raw: unknown): TimelineTask {
     const value = record[key];
     return typeof value === 'string' && value.trim() ? value : undefined;
   };
+  const nestedName = (key: string): string | undefined => {
+    const value = record[key];
+    if (!value || typeof value !== 'object') return undefined;
+    const name = (value as Record<string, unknown>).name;
+    return typeof name === 'string' && name.trim() ? name : undefined;
+  };
   return {
     taskId,
     label: text('number') ?? taskId,
-    title: text('title')?.slice(0, MAX_TITLE_CHARS),
-    status: text('status'),
+    title: (text('subject') ?? text('title'))?.slice(0, MAX_TITLE_CHARS),
+    status: nestedName('workflow') ?? text('status'),
     created: text('created'),
     deadline: text('deadline'),
   };
@@ -113,19 +119,23 @@ export function registerTaskTimeline(server: McpServer, client: DaluxClient): vo
         args.taskIds.map(async (taskId) => {
           try {
             const raw = await client.tasks.getTask(args.projectId, taskId);
-            if (typeof raw === 'string' || !raw) return { taskId, ok: false as const };
+            if (typeof raw === 'string' || !raw) {
+              return { taskId, ok: false as const, reason: 'response was not a task object' };
+            }
             return { taskId, ok: true as const, task: normalizeTask(taskId, raw) };
-          } catch {
-            return { taskId, ok: false as const };
+          } catch (err) {
+            return { taskId, ok: false as const, reason: err instanceof Error ? err.message : String(err) };
           }
         }),
       );
 
       const tasks = results.filter((r) => r.ok).map((r) => r.task);
-      const skipped = results.filter((r) => !r.ok).map((r) => r.taskId);
+      const failures = results.filter((r) => !r.ok);
+      const skipped = failures.map((r) => r.taskId);
+      const skippedDetail = failures.map((r) => `${r.taskId} (${r.reason})`).join(', ');
 
       if (tasks.length === 0) {
-        const message = `Couldn't load any of the requested tasks: ${skipped.join(', ')}`;
+        const message = `Couldn't load any of the requested tasks: ${skippedDetail}`;
         return {
           content: [{ type: 'text' as const, text: message }],
           structuredContent: { available: false, skipped, message },
@@ -135,14 +145,14 @@ export function registerTaskTimeline(server: McpServer, client: DaluxClient): vo
 
       const summary =
         skipped.length > 0
-          ? `Rendering ${tasks.length} task(s) on the timeline (skipped ${skipped.length}: ${skipped.join(', ')}).`
+          ? `Rendering ${tasks.length} task(s) on the timeline (skipped ${skipped.length}: ${skippedDetail}).`
           : `Rendering ${tasks.length} task(s) on the timeline.`;
       return {
         content: [{ type: 'text' as const, text: summary }],
         structuredContent: {
           available: true,
           tasks,
-          ...(skipped.length > 0 ? { skipped, message: `Skipped: ${skipped.join(', ')}` } : {}),
+          ...(skipped.length > 0 ? { skipped, message: `Skipped: ${skippedDetail}` } : {}),
         },
       };
     },

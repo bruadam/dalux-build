@@ -17,6 +17,7 @@
 import { readFile } from 'node:fs/promises';
 import type { LoadedModel } from '@ifc-lite/mcp';
 import type { MeshData } from '@ifc-lite/geometry';
+import { renderToWorldYup, type V3 } from './frames';
 import { loadIfcGeometry } from './runtime';
 
 export interface ModelGeometry {
@@ -27,6 +28,8 @@ export interface ModelGeometry {
    * GeometryResult.instancedGeometryVolumes). Keyed by expressId.
    */
   instancedVolumes: Map<number, number>;
+  /** Render frame -> world translation (Y-up) of `meshes`; see ./frames.ts. */
+  worldOffset: V3;
 }
 
 const cache = new WeakMap<LoadedModel, ModelGeometry>();
@@ -54,6 +57,7 @@ export async function meshModel(model: LoadedModel): Promise<ModelGeometry> {
     const geometryResult: ModelGeometry = {
       meshes: result.meshes,
       instancedVolumes: result.instancedGeometryVolumes ?? new Map(),
+      worldOffset: renderToWorldYup(result.coordinateInfo),
     };
     cache.set(model, geometryResult);
     return geometryResult;

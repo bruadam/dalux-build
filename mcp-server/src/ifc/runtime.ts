@@ -72,6 +72,25 @@ export function loadIfcClashStep(): Promise<IfcClashStep> {
   return clashStepModulePromise;
 }
 
+type IfcClashBcf = typeof import('@ifc-lite/clash/bcf');
+type IfcBcf = typeof import('@ifc-lite/bcf');
+let clashBcfModulePromise: Promise<IfcClashBcf> | null = null;
+let bcfModulePromise: Promise<IfcBcf> | null = null;
+
+/** Clash -> BCF bridge (`@ifc-lite/clash/bcf`): one BCF topic per clash group, deterministic GUIDs. */
+export function loadIfcClashBcf(): Promise<IfcClashBcf> {
+  redirectIfcLiteLogging();
+  clashBcfModulePromise ??= import('@ifc-lite/clash/bcf');
+  return clashBcfModulePromise;
+}
+
+/** BCF reader/writer (`writeBCF` turns a BCFProject into a .bcfzip). */
+export function loadIfcBcf(): Promise<IfcBcf> {
+  redirectIfcLiteLogging();
+  bcfModulePromise ??= import('@ifc-lite/bcf');
+  return bcfModulePromise;
+}
+
 /** Headless geometry/tessellation pipeline used to mesh a model before clashing. */
 export function loadIfcGeometry(): Promise<IfcGeometry> {
   geometryModulePromise ??= import('@ifc-lite/geometry');

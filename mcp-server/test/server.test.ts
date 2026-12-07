@@ -18,8 +18,9 @@ async function connectedClient(
 // Measured: default 23,110, all toolsets 41,487 (68k for all tools before toolsets and compaction).
 // The default grew by ~1,700 with build_record_index/search_record_index and the search-time filters,
 // and by ~400 more with the `background` option of the three build tools.
+// All toolsets: 43,550 with the view_coordination / view_clashes apps (the ifc toolset is not in the default).
 const DEFAULT_BUDGET = 24_700;
-const ALL_BUDGET = 42_300;
+const ALL_BUDGET = 45_700;
 
 describe('tools/list schemas', () => {
   it('carry no $schema dialect key or safe-integer bounds, on any tool', async () => {

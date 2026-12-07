@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import type { DaluxClient } from 'dalux-build-api';
-import { registerIfcViewer, RESOURCE_URI } from '../src/ui/ifcViewer';
+import { CLASH_REVIEW_URI, COORDINATION_URI, registerIfcViewer, RESOURCE_URI, topicPage } from '../src/ui/ifcViewer';
 
 function fakeClient(overrides: Partial<Record<string, unknown>>): DaluxClient {
   return overrides as unknown as DaluxClient;
@@ -47,6 +47,50 @@ describe('registerIfcViewer', () => {
     expect(text).toContain('id="root"');
     expect(text.length).toBeGreaterThan(1000); // the inlined esbuild bundle
     expect((content._meta as { ui?: { csp?: unknown } } | undefined)?.ui?.csp).toBeUndefined();
+  });
+
+  it('serves Inspection, Coordination and Clash Review as three MCP Apps, each opened by its own tool', async () => {
+    const client = await setup();
+
+    const { resources } = await client.listResources();
+    for (const uri of [RESOURCE_URI, COORDINATION_URI, CLASH_REVIEW_URI]) {
+      expect(resources.find((r) => r.uri === uri)?.mimeType).toBe('text/html;profile=mcp-app');
+    }
+    const kindOf = async (uri: string) => {
+      const [content] = (await client.readResource({ uri })).contents;
+      return /window\.__DALUX_APP__="(\w+)"/.exec((content as { text: string }).text)?.[1];
+    };
+    expect(await kindOf(RESOURCE_URI)).toBe('inspect');
+    expect(await kindOf(COORDINATION_URI)).toBe('coordinate');
+    expect(await kindOf(CLASH_REVIEW_URI)).toBe('clashes');
+
+    const { tools } = await client.listTools();
+    const uiOf = (name: string) => (tools.find((t) => t.name === name)?._meta as { ui?: { resourceUri?: string; visibility?: string[] } } | undefined)?.ui;
+    expect(uiOf('view_model_3d')?.resourceUri).toBe(RESOURCE_URI);
+    expect(uiOf('view_coordination')?.resourceUri).toBe(COORDINATION_URI);
+    expect(uiOf('view_clashes')?.resourceUri).toBe(CLASH_REVIEW_URI);
+    expect(uiOf('ifc_viewer_clash_topics')?.visibility).toEqual(['app']);
+    expect(uiOf('ifc_viewer_clash_bcf')?.visibility).toEqual(['app']);
+  });
+
+  it('says so when view_clashes is given a clash job this server does not have', async () => {
+    const client = await setup();
+
+    const result = await client.callTool({ name: 'view_clashes', arguments: { jobId: 'nope' } });
+
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.content)).toContain('Unknown clash jobId');
+  });
+
+  it('pages clash topics by size so each app result stays under the host limit', () => {
+    const topics = Array.from({ length: 400 }, (_, i) => ({ id: String(i), text: 'x'.repeat(900) }));
+    const first = topicPage(topics, 0);
+    const second = topicPage(topics, first.length);
+    expect(first.length).toBeGreaterThan(10);
+    expect(first.length).toBeLessThan(400);
+    expect(JSON.stringify(first).length).toBeLessThanOrEqual(90_000);
+    expect(second[0].id).toBe(String(first.length));
+    expect(topicPage([{ huge: 'y'.repeat(200_000) }], 0)).toHaveLength(1);
   });
 
   it('rejects a file that is not an .ifc', async () => {

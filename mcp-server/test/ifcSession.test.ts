@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { DaluxClient } from 'dalux-build-api';
 
-import { resolveModel } from '../src/ifc/session';
+import { assertReadable, READABLE_TTL_MS, readableFileInfo, resolveModel } from '../src/ifc/session';
 
 /**
  * The download cache and the resident-model map are both keyed by fileId alone
@@ -62,5 +62,60 @@ describe('resolveModel authorization', () => {
     const getFile = jest.fn(async () => null);
 
     await expect(resolveModel(clientWith(getFile), REF)).rejects.toThrow(/is not readable/);
+  });
+});
+
+function client(getFile: jest.Mock): DaluxClient {
+  return { files: { getFile } } as unknown as DaluxClient;
+}
+
+const ref = { projectId: 'p1', fileAreaId: 'fa1', fileId: 'f1' };
+
+describe('assertReadable', () => {
+  afterEach(() => jest.useRealTimers());
+
+  it('asks Dalux once per ref for a burst of checks (the 3D apps fetch hundreds of chunks)', async () => {
+    const getFile = jest.fn().mockResolvedValue({ data: { fileName: 'A.ifc' } });
+    const c = client(getFile);
+
+    await Promise.all(Array.from({ length: 50 }, () => assertReadable(c, ref)));
+    await assertReadable(c, ref);
+
+    expect(getFile).toHaveBeenCalledTimes(1);
+    expect(await readableFileInfo(c, ref)).toEqual({ fileName: 'A.ifc' });
+  });
+
+  it('never shares a check between API keys (clients) or between refs', async () => {
+    const getFile = jest.fn().mockResolvedValue({ data: {} });
+    const keyA = client(getFile);
+    const keyB = client(getFile);
+
+    await assertReadable(keyA, ref);
+    await assertReadable(keyB, ref); // another API key: asks again
+    await assertReadable(keyA, { ...ref, fileAreaId: 'other' }); // another ref: asks again
+    await assertReadable(keyA, ref); // remembered
+
+    expect(getFile).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not remember a refusal', async () => {
+    const getFile = jest.fn().mockResolvedValueOnce('File not found').mockResolvedValueOnce({ data: {} });
+    const c = client(getFile);
+
+    await expect(assertReadable(c, ref)).rejects.toThrow(/not readable/);
+    await expect(assertReadable(c, ref)).resolves.toBeUndefined();
+    expect(getFile).toHaveBeenCalledTimes(2);
+  });
+
+  it('asks Dalux again once the remembered answer expires', async () => {
+    jest.useFakeTimers({ now: 0 });
+    const getFile = jest.fn().mockResolvedValue({ data: {} });
+    const c = client(getFile);
+
+    await assertReadable(c, ref);
+    jest.setSystemTime(READABLE_TTL_MS + 1);
+    await assertReadable(c, ref);
+
+    expect(getFile).toHaveBeenCalledTimes(2);
   });
 });

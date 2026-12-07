@@ -13,19 +13,24 @@
  * array rather than a single fileId.
  */
 import { randomUUID } from 'node:crypto';
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { LoadedModel } from '@ifc-lite/mcp';
-import type { ClashRule } from '@ifc-lite/clash';
+import type { Clash, ClashResult, ClashRule } from '@ifc-lite/clash';
 
 import { derivedDirFor } from '../cachePaths';
 import { runCrossModelClash } from './clashEngine';
+import { assignBcfGuids, buildClashTopics, writeClashBcf, type ClashModelRef } from './clashReview';
+import type { ClashTopic } from './clashTopics';
+import type { V3 } from './frames';
 
 export type ClashStatus = 'running' | 'done' | 'error';
 
 export interface ClashJob {
   id: string;
   fileIds: string[];
+  /** The models clashed, with their Dalux location and file name. */
+  models: ClashModelRef[];
   ruleNames: string[];
   status: ClashStatus;
   startedAt: number;
@@ -49,8 +54,11 @@ export interface ClashJob {
 
 const jobs = new Map<string, ClashJob>();
 
-/** Clashes shown inline/spilled to disk per run, deepest-penetration first. */
-const CLASH_DISPLAY_CAP = 50;
+/**
+ * Clashes kept per run (spilled to disk and reviewable in the clash viewer),
+ * deepest-penetration first. ifc_clash_result still inlines only its topN.
+ */
+const CLASH_DISPLAY_CAP = 500;
 
 /**
  * Types that swamp an unfiltered run without indicating a real problem: rebar
@@ -68,12 +76,50 @@ export interface StartClashOptions {
   fileIds: string[];
   models: LoadedModel[];
   rules: ClashRule[];
+  /** Where each model lives in Dalux, in the same order: lets the clash viewer load them. */
+  refs?: ClashModelRef[];
+}
+
+/** What a finished run writes to `resultPath`. */
+export interface StoredClashRun {
+  summary: ClashResult['summary'];
+  settings: ClashResult['settings'];
+  truncated?: ClashResult['truncated'];
+  /** The kept clashes (deepest first), as the engine reported them. */
+  clashes: Clash[];
+  models: ClashModelRef[];
+  /** Shared clash frame -> world translation (Y-up). */
+  worldOffset: V3;
+  topics: ClashTopic[];
+}
+
+export async function readClashRun(job: ClashJob): Promise<StoredClashRun> {
+  if (job.status !== 'done' || !job.resultPath) throw new Error(`Clash job ${job.id} is ${job.status}, not done.`);
+  return JSON.parse(await readFile(job.resultPath, 'utf-8')) as StoredClashRun;
+}
+
+/**
+ * Writes a .bcfzip with one topic per clash next to the run's result, limited
+ * to `topicIds` (clash ids) when given. Returns its path and topic count.
+ */
+export async function exportClashBcf(job: ClashJob, topicIds?: readonly string[]): Promise<{ path: string; topics: number }> {
+  const run = await readClashRun(job);
+  const keep = topicIds?.length ? new Set(topicIds) : undefined;
+  const clashes = keep ? run.clashes.filter((c) => keep.has(c.id)) : run.clashes;
+  if (!clashes.length) throw new Error('No clashes to export.');
+  const filePath = path.join(path.dirname(job.resultPath!), `clash-${job.id}${keep ? `-${clashes.length}` : ''}.bcfzip`);
+  const topics = await writeClashBcf(
+    { result: run, clashes, topics: run.topics, models: run.models, worldOffset: run.worldOffset },
+    filePath,
+  );
+  return { path: filePath, topics };
 }
 
 export function startClashJob(opts: StartClashOptions): ClashJob {
   const job: ClashJob = {
     id: randomUUID(),
     fileIds: opts.fileIds,
+    models: opts.refs ?? opts.fileIds.map((fileId) => ({ projectId: '', fileAreaId: '', fileId, fileName: fileId })),
     ruleNames: opts.rules.map((r) => r.name),
     status: 'running',
     startedAt: Date.now(),
@@ -83,7 +129,7 @@ export function startClashJob(opts: StartClashOptions): ClashJob {
 
   void (async () => {
     try {
-      const result = await runCrossModelClash({
+      const { result, elements, worldOffset } = await runCrossModelClash({
         models: opts.models,
         rules: opts.rules,
         signal: job.abort.signal,
@@ -95,16 +141,27 @@ export function startClashJob(opts: StartClashOptions): ClashJob {
       const sorted = [...result.clashes].sort((x, y) => x.distance - y.distance);
       const written = sorted.slice(0, CLASH_DISPLAY_CAP);
 
+      // Review topics for the clash viewer: depth, sampled volume, world
+      // coordinates and the BCF GUID an export will give each clash.
+      job.progress = `measuring penetration volumes of ${written.length} clash(es)`;
+      const topics = buildClashTopics(written, elements, job.models, worldOffset);
+      try {
+        await assignBcfGuids({ result, clashes: written, topics, models: job.models, worldOffset });
+      } catch {
+        // A GUID is a convenience for cross-referencing; the review works without it.
+      }
+
       const resultPath = path.join(derivedDirFor(opts.fileIds[0]), `clash-${job.id}.json`);
-      await writeFile(
-        resultPath,
-        JSON.stringify(
-          { summary: result.summary, settings: result.settings, truncated: result.truncated, clashes: written },
-          null,
-          2,
-        ),
-        'utf-8',
-      );
+      const stored: StoredClashRun = {
+        summary: result.summary,
+        settings: result.settings,
+        truncated: result.truncated,
+        clashes: written,
+        models: job.models,
+        worldOffset,
+        topics,
+      };
+      await writeFile(resultPath, JSON.stringify(stored), 'utf-8');
 
       job.summary = result.summary as unknown as Record<string, unknown>;
       job.settings = result.settings as unknown as Record<string, unknown>;

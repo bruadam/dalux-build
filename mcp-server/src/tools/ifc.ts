@@ -33,7 +33,7 @@ import { createDownloadLink } from '../downloadLinks';
 import { AI_PSET_PREFIX, PROVENANCE_PSET } from '../ifc/aiMarking';
 import { buildCatalogue, splitPath, validateColumns } from '../ifc/catalogue';
 import { resolveMembers } from '../ifc/clashEngine';
-import { describeJob, getClashJob, startClashJob, COMMONLY_DOMINANT_TYPES } from '../ifc/clashJobs';
+import { describeJob, getClashJob, readClashRun, startClashJob, COMMONLY_DOMINANT_TYPES } from '../ifc/clashJobs';
 import { propertyDeltas, runModelDiff } from '../ifc/diffEngine';
 import { applyOperation, DEFAULT_MAX_ELEMENTS, type EditOperation, type OperationResult } from '../ifc/editEngine';
 import {
@@ -208,9 +208,8 @@ export async function ifcQueryElements(client: DaluxClient, args: IfcQueryElemen
   const matched = res.data.total ?? res.data.count;
   // A server-side handle on the full match set, so view_model_3d can show it without an id list.
   const expressIds = await queryExpressIds(ctx, model, { type: args.type, property: args.property });
-  const selectionId = expressIds.length
-    ? saveSelection({ fileId: args.fileId, label: describeSelection({ filter: { type: args.type, property: args.property } }), expressIds })
-    : undefined;
+  const spec = { filter: { type: args.type, property: args.property } };
+  const selectionId = expressIds.length ? saveSelection({ fileId: args.fileId, label: describeSelection(spec), expressIds, spec }) : undefined;
   return { matched, selectionId, entities: res.data.entities ?? res.text };
 }
 
@@ -427,6 +426,12 @@ export async function ifcClashStart(client: DaluxClient, args: IfcClashStartInpu
     fileIds: args.models.map((m) => m.fileId),
     models: resolved.map((r) => r.model),
     rules,
+    refs: args.models.map((m, i) => ({
+      projectId: args.projectId,
+      fileAreaId: m.fileAreaId,
+      fileId: m.fileId,
+      fileName: resolved[i].fileName,
+    })),
   });
 
   const unfilteredAdHoc = args.rule && !args.rule.a && !args.rule.b;
@@ -440,7 +445,7 @@ export async function ifcClashStart(client: DaluxClient, args: IfcClashStartInpu
 
 export const ifcClashResultInput = z.object({
   jobId: z.string(),
-  topN: z.number().int().min(1).max(100).optional().describe('Clashes to inline, deepest first (default 20).'),
+  topN: z.number().int().min(1).max(100).optional().describe('Clashes to inline, deepest first (default 20), with penetration depth and volume.'),
 });
 export type IfcClashResultInput = z.infer<typeof ifcClashResultInput>;
 
@@ -451,10 +456,15 @@ export async function ifcClashResult(_client: DaluxClient, args: IfcClashResultI
   const described = describeJob(job);
   if (job.status !== 'done' || !job.resultPath) return described;
 
-  const raw = await import('node:fs/promises').then((fs) => fs.readFile(job.resultPath as string, 'utf-8'));
-  const parsed = JSON.parse(raw) as { clashes?: unknown[] };
-  const clashes = Array.isArray(parsed.clashes) ? parsed.clashes : [];
-  return { ...described, topClashes: clashes.slice(0, args.topN ?? 20) };
+  const run = await readClashRun(job);
+  // Topics carry what a reviewer reads: both elements, penetration depth (m),
+  // sampled penetration volume (m³), world point and BCF topic GUID.
+  const topics = Array.isArray(run.topics) ? run.topics : [];
+  return {
+    ...described,
+    topClashes: topics.slice(0, args.topN ?? 20).map(({ bounds: _bounds, ...topic }) => topic),
+    nextStep: `Show them in the clash review viewer with view_clashes (jobId "${job.id}").`,
+  };
 }
 
 // ---------- ifc_volumes_start / ifc_volumes_result ----------

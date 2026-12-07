@@ -1,5 +1,5 @@
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { MAX_PIECE_BYTES, packEncodedChunks, splitMesh, unpackChunk, type PackableMesh } from '../src/ifc/meshPack';
+import { MAX_PIECE_BYTES, meshesBounds, packEncodedChunks, spatialOrder, splitMesh, unpackChunk, weldMesh, type PackableMesh } from '../src/ifc/meshPack';
 import { APP_RESULT_MAX_CHARS, describeSelection, fitElementDetails, getSelection, saveSelection, SELECTION_PAGE_SIZE } from '../src/ifc/viewerData';
 import { chipLabel, elementStyle, type ViewState } from '../src/ifc/viewerVisibility';
 
@@ -21,6 +21,15 @@ function noisyMesh(expressId: number, triangles: number): PackableMesh {
   return { expressId, ifcType: 'IfcWall', positions, indices, color: [1, 1, 1, 1] };
 }
 
+/** Every triangle of `c` as 9 coordinates, for comparing geometry independent of vertex order. */
+function trianglesOf(c: { positions: Float32Array; indices: Uint32Array }): number[][] {
+  const out: number[][] = [];
+  for (let i = 0; i < c.indices.length; i += 3) {
+    out.push([0, 1, 2].flatMap((k) => [...c.positions.slice(3 * c.indices[i + k], 3 * c.indices[i + k] + 3)]));
+  }
+  return out;
+}
+
 describe('meshPack', () => {
   it('round-trips meshes, splitting chunks by encoded size and rebasing indices per chunk', () => {
     const meshes = [mesh(1, 'IfcWall', 2), mesh(2, 'IfcBeam', 1), mesh(3, 'IfcWall', 3)];
@@ -39,13 +48,55 @@ describe('meshPack', () => {
     expect([...one.typeIndices]).toEqual([1, 0, 1]);
     expect([...one.vertexCounts]).toEqual([6, 3, 9]);
     expect(one.indices[6]).toBe(6); // second mesh's first index, rebased past the first mesh's 6 vertices
-    expect(one.positions[18]).toBe(2);
+    expect(one.positions[18]).toBeCloseTo(2, 3);
   });
 
   it('adds each mesh origin to its positions', () => {
     const m = { ...mesh(1, 'IfcWall', 1), origin: [10, 20, 30] };
     const c = unpackChunk(fromBase64(packEncodedChunks([m], 1e9, toBase64).chunks[0]));
-    expect([...c.positions.slice(0, 3)]).toEqual([11, 22, 33]);
+    expect([...c.positions.slice(0, 3)].map((x) => Math.round(x * 1000) / 1000)).toEqual([11, 22, 33]);
+  });
+
+  it('welds duplicate vertices and keeps every triangle', () => {
+    // A unit quad as two triangles with a vertex per corner per triangle (6 vertices, 4 distinct).
+    const quad: PackableMesh = {
+      expressId: 5, ifcType: 'IfcSlab', color: [1, 1, 1, 1],
+      positions: new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0]),
+      indices: new Uint32Array([0, 1, 2, 3, 4, 5]),
+    };
+    const welded = weldMesh(quad);
+    expect(welded.positions.length / 3).toBe(4);
+    expect(trianglesOf(welded)).toEqual(trianglesOf(quad));
+    const c = unpackChunk(fromBase64(packEncodedChunks([quad], 1e9, toBase64).chunks[0]));
+    expect(c.vertexCounts[0]).toBe(4);
+    expect(trianglesOf(c)).toEqual(trianglesOf(quad));
+  });
+
+  it('quantizes positions to within 1/131070 of each piece\'s extent', () => {
+    const m = noisyMesh(3, 2_000); // coordinates spread over 0..100
+    m.origin = [700, 15, -610]; // a shifted render frame
+    const c = unpackChunk(fromBase64(packEncodedChunks([m], 1e9, toBase64).chunks[0]));
+    const expected = trianglesOf({ ...m, positions: m.positions.map((x, i) => x + m.origin![i % 3]) });
+    const actual = trianglesOf(c);
+    expect(actual).toHaveLength(expected.length);
+    let worst = 0;
+    actual.forEach((tri, t) => tri.forEach((x, k) => (worst = Math.max(worst, Math.abs(x - expected[t][k])))));
+    expect(worst).toBeLessThanOrEqual(100 / 131_070 + 1e-4);
+  });
+
+  it('rejects a chunk in another format', () => {
+    const bytes = fromBase64(packEncodedChunks([mesh(1, 'IfcWall', 1)], 1e9, toBase64).chunks[0]);
+    new Uint32Array(bytes.buffer, bytes.byteOffset, 1)[0] = 1;
+    expect(() => unpackChunk(bytes)).toThrow(/format 1/);
+  });
+
+  it('orders meshes along a space-filling curve and bounds them', () => {
+    const at = (expressId: number, x: number, y: number, z: number): PackableMesh => ({
+      expressId, color: [1, 1, 1, 1], indices: new Uint32Array([0, 1, 2]), positions: new Float32Array([x, y, z, x + 1, y, z, x, y + 1, z]),
+    });
+    const meshes = [at(1, 90, 90, 90), at(2, 0, 0, 0), at(3, 91, 90, 90), at(4, 1, 0, 0)];
+    expect(spatialOrder(meshes).map((m) => m.expressId)).toEqual([2, 4, 1, 3]);
+    expect(meshesBounds(meshes)).toEqual({ min: [0, 0, 0], max: [92, 91, 90] });
   });
 
   it('splits a big mesh into pieces that keep every triangle', () => {
@@ -95,6 +146,12 @@ describe('selections', () => {
     expect(getSelection(id, 'f1')).toEqual({ fileId: 'f1', label: 'IfcColumn', expressIds: [5, 6] });
     expect(getSelection(id, 'other')).toBeUndefined();
     expect(getSelection('sel_unknown', 'f1')).toBeUndefined();
+  });
+
+  it('keeps the spec a selection came from, so the viewer can resolve it again after a restart', () => {
+    const spec = { filter: { type: 'IfcDoor', property: { path: 'Pset_DoorCommon.FireRating', op: 'exists' } } };
+    const id = saveSelection({ fileId: 'f1', label: describeSelection(spec), expressIds: [7], spec });
+    expect(getSelection(id, 'f1')?.spec).toEqual(spec);
   });
 
   it('fits a full page of the largest express ids in one app result', () => {

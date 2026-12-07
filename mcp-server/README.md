@@ -365,7 +365,7 @@ Details worth knowing:
 
 The app is plain WebGL (three.js) and makes no network requests of its own, so it runs under the default MCP Apps CSP (`connect-src 'none'`) and needs no WebGPU. It pulls everything through host-proxied calls to app-only tools (`_meta.ui.visibility: ["app"]`, hidden from the model):
 
-- `ifc_viewer_geometry` — the model tessellated once on the server with ifc-lite, packed into ~3 MB binary chunks (`src/ifc/meshPack.ts`), gzip + base64.
+- `ifc_viewer_geometry` — the model tessellated once on the server with ifc-lite, then packed into binary chunks of at most 90,000 characters each (`src/ifc/meshPack.ts`, gzip + base64). Packing welds duplicate vertices, quantizes positions to 16 bits per mesh piece (error under 1/131,070 of the piece's size) and delta-codes them, which makes the data about 6× smaller. Meshes are sorted in space, so each chunk covers a compact region. The app fetches 4 chunks at a time.
 - `ifc_viewer_element` — class, name, GlobalId, material, property and quantity sets for the side panel.
 - `ifc_viewer_selection` — the express ids behind a `selectionId`.
 

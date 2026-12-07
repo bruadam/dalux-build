@@ -85,15 +85,66 @@ async function downloadIfc(client: DaluxClient, ref: IfcRef): Promise<string> {
  * parse or mesh an entire model. downloadIfc repeats the lookup on the cold
  * path; that is one request against a download, and keeping the check
  * unconditional here means no branch below can forget it.
+ *
+ * A positive answer is remembered for READABLE_TTL_MS per DaluxClient (one per
+ * API key, so tenants never share it) and per exact ref. The 3D apps fetch a
+ * model in hundreds of geometry chunks; checking each with Dalux hit its rate
+ * limit (HTTP 429) on federated models. Revoked access is therefore noticed
+ * within that window rather than at once. Refusals are never remembered, and
+ * concurrent checks of one ref share a single request.
  */
 export async function assertReadable(client: DaluxClient, ref: IfcRef): Promise<void> {
-  const result = await client.files.getFile(ref.projectId, ref.fileAreaId, ref.fileId);
-  if (result == null || typeof result === 'string') {
-    throw new Error(
-      `File ${ref.fileId} is not readable in project ${ref.projectId}, file area ${ref.fileAreaId}` +
-        (typeof result === 'string' ? `: ${result}` : '.'),
-    );
+  await readableFileInfo(client, ref);
+}
+
+export const READABLE_TTL_MS = 5 * 60 * 1000;
+const readableChecks = new WeakMap<DaluxClient, Map<string, { info: Promise<Record<string, unknown>>; expiresAt: number }>>();
+
+/** The file's Dalux metadata, after the same check as assertReadable (and sharing its cache). */
+export function readableFileInfo(client: DaluxClient, ref: IfcRef): Promise<Record<string, unknown>> {
+  let perClient = readableChecks.get(client);
+  if (!perClient) readableChecks.set(client, (perClient = new Map()));
+  const key = `${ref.projectId}\u0000${ref.fileAreaId}\u0000${ref.fileId}`;
+  const now = Date.now();
+  const hit = perClient.get(key);
+  if (hit && hit.expiresAt > now) return hit.info;
+  for (const [k, v] of perClient) if (v.expiresAt <= now) perClient.delete(k);
+  const info = (async () => {
+    const result = await client.files.getFile(ref.projectId, ref.fileAreaId, ref.fileId);
+    if (result == null || typeof result === 'string') {
+      throw new Error(
+        `File ${ref.fileId} is not readable in project ${ref.projectId}, file area ${ref.fileAreaId}` +
+          (typeof result === 'string' ? `: ${result}` : '.'),
+      );
+    }
+    return ((result as { data?: Record<string, unknown> }).data ?? result) as Record<string, unknown>;
+  })();
+  const entry = { info, expiresAt: now + READABLE_TTL_MS };
+  perClient.set(key, entry);
+  info.catch(() => {
+    if (perClient!.get(key) === entry) perClient!.delete(key);
+  });
+  return info;
+}
+
+const preparing = new Map<string, Promise<string>>();
+
+/**
+ * Path of the local .ifc for `ref` (downloaded once into the shared cache),
+ * after the access check — without parsing it. The 3D viewer only needs the
+ * file to mesh, so federated views of many models do not churn the parsed
+ * models kept resident here. Concurrent callers share one download.
+ */
+export async function readableIfcPath(client: DaluxClient, ref: IfcRef): Promise<string> {
+  await assertReadable(client, ref);
+  const resident = entries.get(ref.fileId);
+  if (resident) return resident.filePath;
+  let pending = preparing.get(ref.fileId);
+  if (!pending) {
+    pending = localIfcPath(client, ref).finally(() => preparing.delete(ref.fileId));
+    preparing.set(ref.fileId, pending);
   }
+  return pending;
 }
 
 function evictIdle(): void {

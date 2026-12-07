@@ -292,9 +292,21 @@ Compares two revisions, or an edit session with its source. Set \`byContent\` wh
 GlobalIds (a re-export), or every element reads as deleted and re-added. Data only: a moved element with the
 same data reads as unchanged — say so when reporting a clean diff.
 
-## \`view_model_3d\`
-Interactive 3D viewer in hosts with MCP Apps. Pass a \`selectionId\` (or \`filter\` / up to 200 \`globalIds\`) and a
-\`mode\`: \`isolate\`, \`xray\` (default) or \`highlight\`. The element the user clicks comes back as context.
+## 3D apps (hosts with MCP Apps) — one per task
+- **Inspection** — \`view_model_3d\`: one model. Pass a \`selectionId\` (or \`filter\` / up to 200 \`globalIds\`) and a
+  \`mode\`: \`isolate\`, \`xray\` (default) or \`highlight\`. The element the user clicks comes back as context.
+- **Coordination** — \`view_coordination(projectId, models[])\`: up to 20 models — a full federated model — in one view (aligned to
+  world coordinates), coloured by model, toggled per model, one live filter across all of them.
+- **Clash review** — \`view_clashes(jobId)\` once \`ifc_clash_result\` says done: BCF topics on the right (title,
+  severity, penetration depth, sampled penetration volume), filterable by model, severity and IFC type; selecting
+  one renders its two elements (red/blue) at the overlap. The user can export the shown topics as a .bcfzip, and the
+  topic they look at comes back as context. \`ifc_clash_result\` returns the same topics as data.
+- Penetration volume is sampled inside the overlap box (a few % accurate); depth marked "estimate" comes from
+  bounding boxes, not the meshes — say so when it matters.
+- You cannot drive an open 3D app. Its \`ifc_viewer_*\` tools are for the app only, and hosts refuse a widget's
+  tools from chat for a local connector. To change what is shown, call \`view_model_3d\` / \`view_coordination\` /
+  \`view_clashes\` again (a new app). The app already sends you what the user selected or is reviewing; for more,
+  use \`ifc_query_elements\`, \`ifc_property_values\` or \`ifc_clash_result\`.
 
 ## Forms, quality, scheduling
 Paged lists like everywhere else: \`list_forms\` / \`get_form\`; \`list_test_plans\`, \`list_test_plan_registrations\`,
